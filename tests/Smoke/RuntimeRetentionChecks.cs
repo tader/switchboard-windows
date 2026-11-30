@@ -352,8 +352,10 @@ internal static class RuntimeRetentionChecks {
             Require(File.ReadAllText(Success(settings)) == prior && File.Exists(Path.Combine(state, RuntimeSelection.Journal)),
                 "An older supervisor's readiness acknowledgement published or pruned without an owned lease.");
             wait(restarted.Stop());
+            var cleanupLog = Path.Combine(state, "runtime-cleanup.log");
+            var diagnostics = File.Exists(cleanupLog) ? File.ReadAllText(cleanupLog) : "No cleanup log.";
             Require(Restore(settings, confirmed, root) == snapshot && !Directory.Exists(failed) &&
-                !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not publish the last working rollback pair under its lease.");
+                !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not publish the last working rollback pair under its lease. " + diagnostics);
             if (nested != null) {
                 Require(Directory.Exists(nested) && File.Exists(Path.Combine(target!, "sentinel")) &&
                     File.ReadAllText(Path.Combine(state, "runtime-cleanup.log")).Contains("reparse points"),

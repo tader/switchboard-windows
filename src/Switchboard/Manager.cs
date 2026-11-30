@@ -45,6 +45,7 @@ public sealed class Manager : IDisposable {
     private readonly SemaphoreSlim commands = new(1);
     private readonly System.Windows.Threading.DispatcherTimer poll = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool stopping;
+    private bool servingNeedsFinalization;
     private TaskCompletionSource<JsonElement>? account;
     private string? accountId;
     private Job job = new();
@@ -156,6 +157,7 @@ public sealed class Manager : IDisposable {
                         // This acknowledgement proves readiness, but the supervisor still owns
                         // the lease. Legacy supervisors finalize only after a clean stop.
                         servingStamp = restartStamp;
+                        servingNeedsFinalization = true;
                         needsConfirmation = false;
                         ServingRuntimeAcknowledged?.Invoke(process);
                     }
@@ -177,6 +179,8 @@ public sealed class Manager : IDisposable {
                     break;
                 case "server-failed":
                     servingStamp = null;
+                    if (stopping && servingNeedsFinalization) await Send(new { action = "quit" });
+                    servingNeedsFinalization = false;
                     ClearAccountStatus();
                     Status = "Not running";
                     Error = "The server stopped repeatedly. Check the logs before starting it again.";
@@ -208,6 +212,8 @@ public sealed class Manager : IDisposable {
                             } catch (Exception error) {
                                 RuntimeRetention.Report(settings.StatePath, error);
                             }
+                            servingNeedsFinalization = false;
+                            await Send(new { action = "quit" });
                         }
                         ClearAccountStatus();
                         Status = "Not running";
@@ -215,6 +221,11 @@ public sealed class Manager : IDisposable {
                     break;
                 case "account-result": if (m.GetProperty("requestId").GetString() == accountId) account?.TrySetResult(m.Clone()); break;
                 case "error":
+                    if (stopping && servingNeedsFinalization) {
+                        servingStamp = null;
+                        servingNeedsFinalization = false;
+                        await Send(new { action = "quit" });
+                    }
                     ClearAccountStatus();
                     Error = "The action could not complete. Check folders, port and the recovery journal.";
                     if (Status == "Starting…") {
@@ -225,7 +236,7 @@ public sealed class Manager : IDisposable {
             }
             if(before!=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState))Notify();
         } } catch { Error = "The local manager disconnected. Stop and inspect the recovery journal."; }
-        finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
+        finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){servingNeedsFinalization=false;job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
     }
     private static T WithRuntimeLeases<T>(Settings settings, Func<T> action) {
         using var controller = RuntimeInstaller.Lease(Path.Combine(settings.StatePath, "controller-lease.db"));
@@ -245,7 +256,10 @@ public sealed class Manager : IDisposable {
         Status = "Stopping…";
         ClearAccountStatus();
         Notify();
-        try { await Send(new { action = "quit" }); await child!.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));if(reader!=null)await reader; poll.Stop(); child.Dispose(); child = null; Status = "Not running"; Notify(); return true; }
+        try {
+            // Keep the supervisor pipe open until Settings receives the stop acknowledgement.
+            await Send(new { action = servingNeedsFinalization ? "stop" : "quit" });
+            await child!.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));if(reader!=null)await reader; poll.Stop(); child.Dispose(); child = null; Status = "Not running"; Notify(); return true; }
         catch { Error = "Switchboard is still finishing an operation. Wait and retry."; Notify(); return false; }
         finally { stopping=false; }
     }
