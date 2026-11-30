@@ -38,6 +38,7 @@ public sealed class Manager : IDisposable {
     }
     public CancellationTokenSource? Installation { get; private set; }
     internal Func<Settings, Action<string>, CancellationToken, Task<string>>? RuntimeInstallation { get; set; }
+    internal Action? BeforeRuntimeRestart { get; set; }
     private Process? child;
     private Task? reader;
     private readonly SemaphoreSlim commands = new(1);
@@ -133,20 +134,34 @@ public sealed class Manager : IDisposable {
     }
     private async Task Read(Process process, object startRequest, string runtime, bool needsConfirmation) {
         var awaitingLease = false;
+        var restartedForConfirmation = false;
         try { while (await process.StandardOutput.ReadLineAsync() is { } line) {
             if (line.Length > 1024 * 1024) throw new Exception("Invalid manager response.");
             var before=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState);
             var m = JsonDocument.Parse(line).RootElement;
             switch (m.GetProperty("event").GetString()) {
                 case "started":
-                    if (stopping || Status=="Stopping…") break;
-                    if (needsConfirmation) {
+                    if (disposed || stopping || Status=="Stopping…" || process.HasExited) break;
+                    if (needsConfirmation && !restartedForConfirmation) {
                         if (awaitingLease) break;
                         // Older supervisors acknowledge bootstrap while holding the lease.
-                        // Stop to acquire it for confirmation, then restart this supervisor.
+                        // Check the rollback snapshot under both leases before the serving start.
                         awaitingLease = true;
                         await Send(new { action = "stop" });
                         break;
+                    }
+                    if (needsConfirmation) {
+                        try {
+                            // The serving supervisor owns the controller lease. Publish before
+                            // requesting status, which enables API updates in this supervisor.
+                            RuntimeSelection.Confirm(Settings, runtime);
+                        } catch (Exception error) {
+                            Error = error.Message;
+                            Status = "Stopping…";
+                            await Send(new { action = "quit" });
+                            break;
+                        }
+                        needsConfirmation = false;
                     }
                     Status = "Running on this PC";
                     NeedsAccountSetup = m.TryGetProperty("setupUrl", out var setup) && setup.ValueKind == JsonValueKind.String;
@@ -173,15 +188,16 @@ public sealed class Manager : IDisposable {
                     if (awaitingLease && !stopping) {
                         awaitingLease = false;
                         try {
-                            await Task.Run(() => ConfirmSelection(runtime));
+                            await Task.Run(() => ValidateStoppedSelection(runtime));
+                            BeforeRuntimeRestart?.Invoke();
                         } catch (Exception error) {
                             Error = error.Message;
                             Status = "Stopping…";
                             await Send(new { action = "quit" });
                             break;
                         }
-                        if (stopping) break;
-                        needsConfirmation = false;
+                        if (stopping || disposed) break;
+                        restartedForConfirmation = true;
                         await Send(startRequest);
                     } else {
                         ClearAccountStatus();
@@ -202,11 +218,11 @@ public sealed class Manager : IDisposable {
         } } catch { Error = "The local manager disconnected. Stop and inspect the recovery journal."; }
         finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
     }
-    private void ConfirmSelection(string runtime) {
+    private void ValidateStoppedSelection(string runtime) {
         using var controller = RuntimeInstaller.Lease(Path.Combine(Settings.StatePath, "controller-lease.db"));
         RuntimeSelection.EnsureData(Settings);
         using var server = RuntimeInstaller.Lease(Path.Combine(Settings.DataPath, ".server-lease.db"));
-        RuntimeSelection.Confirm(Settings, runtime);
+        RuntimeSelection.ValidateConfirmation(Settings, runtime);
     }
 
     private async Task Send(object message) {

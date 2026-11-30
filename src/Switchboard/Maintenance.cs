@@ -39,12 +39,12 @@ public static class Maintenance {
     internal static Dictionary<string,string> Inventory(string folder) {
         var entries = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         if (!Directory.Exists(folder)) return entries;
-        if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint)) throw new Exception("Relocation requires folders without reparse points.");
+        if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("Folder inventory cannot include reparse points.");
         void Visit(string directory,string prefix,bool root) {
             foreach(var file in Directory.EnumerateFileSystemEntries(directory)) {
                 var name=Path.GetFileName(file);
                 if(name.StartsWith("Singleton") || root && (RelocationMetadata(name) || System.Text.RegularExpressions.Regex.IsMatch(name,@"^(?:[.]server-lease|controller-lease)[.]db(?:-|$)"))) continue;
-                var attrs=File.GetAttributes(file);if(attrs.HasFlag(FileAttributes.ReparsePoint))throw new Exception("Relocation requires folders without reparse points.");
+                var attrs=File.GetAttributes(file);if(attrs.HasFlag(FileAttributes.ReparsePoint))throw new IOException("Folder inventory cannot include reparse points.");
                 var relative=Path.Combine(prefix,name);
                 if(attrs.HasFlag(FileAttributes.Directory)){entries[relative]="directory";Visit(file,relative,false);}
                 else {using var stream=File.OpenRead(file);entries[relative]=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));}

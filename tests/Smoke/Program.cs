@@ -293,6 +293,7 @@ class Program {
                 RuntimeRetentionChecks.CheckPruning(Path.Combine(root, "RuntimeRetention"));
                 RuntimeRetentionChecks.CheckRestart(Path.Combine(root, "RuntimeRetentionRestart"));
                 RuntimeRetentionChecks.CheckFailedLaunch(Path.Combine(root, "RuntimeRetentionLaunch"), Path.GetFullPath(args[1]), Wait);
+                RuntimeRetentionChecks.CheckFailedLaunch(Path.Combine(root, "RuntimeRetentionExit"), Path.GetFullPath(args[1]), Wait, exitBeforeRestart: true);
                 Console.WriteLine("Starting native manager/core lifecycle checks");
                 var socket=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);socket.Start();var port=((System.Net.IPEndPoint)socket.LocalEndpoint).Port;socket.Stop();
                 var owned=new Settings{DataPath=Path.Combine(root,"OwnedData"),StatePath=Path.Combine(root,"OwnedState"),RuntimePath=Path.GetFullPath(args[1]),Configured=true,Port=port,BrowserUrl=$"http://127.0.0.1:{port}"};

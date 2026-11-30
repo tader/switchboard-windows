@@ -1,4 +1,6 @@
 using System.IO;
+using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Switchboard;
 
@@ -18,11 +20,37 @@ internal static class RuntimeRetentionChecks {
         return path;
     }
 
+    private const string FixtureSecret = "synthetic retained credential";
+
+    private static void WriteKey(string data) =>
+        File.WriteAllText(Path.Combine(data, "secret.key"), Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
+
+    private static AesGcm OpenKey(string data) =>
+        new(Convert.FromHexString(File.ReadAllText(Path.Combine(data, "secret.key"))), 16);
+
+    private static void WriteEncryptedFixture(string data) {
+        using var key = OpenKey(data);
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(FixtureSecret);
+        var envelope = new byte[12 + 16 + plaintext.Length];
+        RandomNumberGenerator.Fill(envelope.AsSpan(0, 12));
+        key.Encrypt(envelope.AsSpan(0, 12), plaintext, envelope.AsSpan(28), envelope.AsSpan(12, 16));
+        File.WriteAllText(Path.Combine(data, "fixture.enc"), Convert.ToBase64String(envelope));
+    }
+
+    private static string? DecryptFixture(string data) {
+        using var key = OpenKey(data);
+        var envelope = Convert.FromBase64String(File.ReadAllText(Path.Combine(data, "fixture.enc")));
+        var plaintext = new byte[envelope.Length - 28];
+        key.Decrypt(envelope.AsSpan(0, 12), envelope.AsSpan(28), envelope.AsSpan(12, 16), plaintext);
+        return JsonSerializer.Deserialize<string>(plaintext);
+    }
+
     private static Settings Fixture(string root, string? previous) {
         var state = Folder(root, "state");
         var data = Folder(root, "data");
         File.WriteAllText(Path.Combine(data, "switchboard.db"), "database");
-        File.WriteAllText(Path.Combine(data, "master.key"), "key");
+        WriteKey(data);
+        WriteEncryptedFixture(data);
         File.WriteAllText(Path.Combine(Folder(data, "browser-profile"), "profile"), "profile");
         return new Settings { DataPath = data, StatePath = state, RuntimePath = previous, Configured = previous != null };
     }
@@ -56,7 +84,7 @@ internal static class RuntimeRetentionChecks {
         var destination = Path.Combine(root, Guid.NewGuid().ToString());
         RuntimeInstaller.Copy(backup, destination);
         Require(File.ReadAllText(Path.Combine(destination, "switchboard.db")) == "database" &&
-            File.ReadAllText(Path.Combine(destination, "master.key")) == "key" &&
+            DecryptFixture(destination) == FixtureSecret &&
             File.ReadAllText(Path.Combine(destination, "browser-profile", "profile")) == "profile",
             "The recorded snapshot did not restore its database, key and profile.");
         return backup;
@@ -80,10 +108,23 @@ internal static class RuntimeRetentionChecks {
         var old = Prepared(state, 'f');
         var locked = Path.Combine(old, "locked.txt");
         File.WriteAllText(locked, "locked");
+        Leased(settings, () => ApiUpgrade(settings, initial, api, '1'));
+        var keyFile = Path.Combine(settings.DataPath, "secret.key");
+        var key = File.ReadAllText(keyFile);
+        var priorSuccess = File.ReadAllText(Success(settings));
+        File.Delete(keyFile);
+        try {
+            Leased(settings, () => RuntimeSelection.PrepareRollback(settings));
+            throw new Exception("Preparation accepted an existing database without secret.key.");
+        } catch (IOException error) when (error.Message.Contains("secret.key")) {}
+        Require(!File.Exists(keyFile) && File.ReadAllText(Success(settings)) == priorSuccess,
+            "A missing key changed the prior confirmed rollback record.");
+        Restore(settings, initial, root);
+        File.WriteAllText(keyFile, key);
+
         string apiBackup = "";
         string nativeBackup = "";
         using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.Read)) {
-            Leased(settings, () => ApiUpgrade(settings, initial, api, '1'));
             apiBackup = Restore(settings, initial, root);
             Leased(settings, () => {
                 RuntimeSelection.Stage(settings, native, RuntimeSelection.PrepareRollback(settings), null);
@@ -123,6 +164,7 @@ internal static class RuntimeRetentionChecks {
             RuntimeSelection.Stage(first, initial, RuntimeSelection.PrepareRollback(first), null);
             Require(!File.Exists(Success(first)), "First install was confirmed before startup.");
             File.WriteAllText(Path.Combine(first.DataPath, "switchboard.db"), "created at startup");
+            WriteKey(first.DataPath);
             RuntimeSelection.Confirm(first, initial);
         });
         var record = RuntimeSelection.Read(Success(first));
@@ -159,7 +201,7 @@ internal static class RuntimeRetentionChecks {
             "Restart did not replay the real journal while preserving the confirmation boundary.");
     }
 
-    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait) {
+    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait, bool exitBeforeRestart = false) {
         var state = Folder(root, "state");
         var earlier = Prepared(state, 'a');
         var confirmed = Prepared(state, 'b', api: true);
@@ -168,6 +210,34 @@ internal static class RuntimeRetentionChecks {
         var settings = Fixture(root, earlier);
         Leased(settings, () => ApiUpgrade(settings, earlier, confirmed, '1'));
         var prior = File.ReadAllText(Success(settings));
+        string? nested = null;
+        string? target = null;
+        string? retired = null;
+        string? owner = null;
+        if (!exitBeforeRestart) {
+            Leased(settings, () => {
+                var obsolete = RuntimeSelection.PrepareRollback(settings).Backup!;
+                var profile = Path.Combine(obsolete, "browser-profile");
+                target = Folder(root, "unrelated-junction-target");
+                File.WriteAllText(Path.Combine(target, "sentinel"), "outside");
+                nested = Path.Combine(profile, "junction");
+                using var link = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{nested}\" \"{target}\"") {
+                    UseShellExecute = false, CreateNoWindow = true
+                })!;
+                link.WaitForExit();
+                Require(link.ExitCode == 0, "Could not create the nested junction fixture.");
+
+                var gone = RuntimeSelection.PrepareRollback(settings).Backup!;
+                var rootBackups = Path.GetDirectoryName(gone)!;
+                var name = Path.GetFileName(gone);
+                owner = Path.Combine(rootBackups, name + ".native.json");
+                retired = Folder(rootBackups, ".settings-retired-" + Guid.NewGuid().ToString("N"));
+                RuntimeSelection.Write(Path.Combine(retired, "retired.json"),
+                    new { Kind = "backups", Name = name, Created = Directory.GetCreationTimeUtc(gone) });
+                Directory.Delete(gone, true);
+            });
+        }
+
 
         void Supervisor(string runtime, bool fail) {
             File.Copy(Path.Combine(core, "bin", "node.exe"), Path.Combine(Folder(runtime, "bin"), "node.exe"));
@@ -175,13 +245,16 @@ internal static class RuntimeRetentionChecks {
                 import { createInterface } from 'node:readline';
                 import { DatabaseSync } from 'node:sqlite';
                 import { join } from 'node:path';
+                import { appendFileSync } from 'node:fs';
                 const emit = event => console.log(JSON.stringify({ event }));
-                let lease;
+                let lease, starts = 0;
                 const lines = createInterface({ input: process.stdin });
                 lines.on('line', line => {
                   const request = JSON.parse(line);
                   if (request.action === 'start') {
-                    if (FAIL) { emit('error'); return; }
+                    starts++;
+                    appendFileSync(join(request.settings.stateDir, 'starts.log'), starts + '\n');
+                    if (FAIL && starts === 2) { emit('error'); return; }
                     lease = new DatabaseSync(join(request.settings.stateDir, 'controller-lease.db'));
                     lease.exec('BEGIN EXCLUSIVE');
                     emit('started');
@@ -212,8 +285,16 @@ internal static class RuntimeRetentionChecks {
         }));
         string snapshot;
         using (var manager = new Manager(settings, _ => {})) {
+            var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (exitBeforeRestart) manager.BeforeRuntimeRestart = () => {
+                manager.Dispose();
+                exited.SetResult();
+            };
             Install(manager, failed);
-            Until(() => manager.Error != null && !manager.Running);
+            if (exitBeforeRestart) wait(exited.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+            else Until(() => manager.Error != null && !manager.Running);
+            Require(File.ReadAllLines(Path.Combine(state, "starts.log")).Length == (exitBeforeRestart ? 1 : 2),
+                "The fixture did not reach the intended restart boundary.");
             var pending = RuntimeSelection.ReadPending(manager.Settings);
             snapshot = pending!.Rollback!.Backup!;
             Require(File.ReadAllText(Success(settings)) == prior && Directory.Exists(earlier) && Directory.Exists(failed),
@@ -226,6 +307,14 @@ internal static class RuntimeRetentionChecks {
             Require(restarted.ServerStarted, restarted.Error ?? "Replacement did not start.");
             Require(Restore(settings, confirmed, root) == snapshot && !Directory.Exists(failed) &&
                 !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not retain the last working rollback pair.");
+            if (nested != null) {
+                Require(Directory.Exists(nested) && File.Exists(Path.Combine(target!, "sentinel")) &&
+                    File.ReadAllText(Path.Combine(state, "runtime-cleanup.log")).Contains("reparse points"),
+                    "Cleanup did not preserve and log the obsolete snapshot with a nested junction.");
+                Require(!File.Exists(owner) && !Directory.Exists(retired),
+                    "Cleanup did not remove the ownership sidecar for an already removed payload.");
+                Directory.Delete(nested);
+            }
             wait(restarted.Stop());
         }
     }

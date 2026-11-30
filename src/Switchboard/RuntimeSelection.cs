@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Switchboard;
 
-// Selection metadata is read and written only while the controller is stopped and its lease is held.
+// The native installer or the serving supervisor must hold the controller lease.
 internal static class RuntimeSelection {
     internal const string Journal = "runtime-install.json";
     private const string LastSuccess = "last-success.json";
@@ -38,6 +38,7 @@ internal static class RuntimeSelection {
         if (RuntimeRetention.HasKind(settings.DataPath, FileAttributes.Directory)) {
             if (Path.Exists(Path.Combine(state, LastSuccess)) && !HasDatabase(settings.DataPath))
                 throw new IOException("The confirmed Switchboard database is unavailable. Restore it before continuing.");
+            if (HasDatabase(settings.DataPath)) RequireKey(settings.DataPath);
             Settings.PrivateFolder(settings.DataPath);
             return;
         }
@@ -74,6 +75,7 @@ internal static class RuntimeSelection {
         }
         if (!HasDatabase(settings.DataPath))
             throw new IOException("The existing Switchboard database is unavailable. Restore it before updating.");
+        RequireKey(settings.DataPath);
         if (!RuntimeRetention.HasKind(Path.Combine(previous, "runtime.json"), 0))
             throw new IOException("The previous runtime is unavailable. Restore it before updating.");
 
@@ -124,6 +126,22 @@ internal static class RuntimeSelection {
             !TrySnapshot(settings.StatePath, rollback.Backup, out var files) ||
             !Maintenance.Matches(rollback.Backup, files))
             throw new IOException("The pending rollback runtime or verified snapshot is unavailable. Restore it before continuing.");
+        var liveKey = RequireKey(settings.DataPath);
+        if (liveKey != null && liveKey != RequireKey(rollback.Backup))
+            throw new IOException("The rollback snapshot does not contain the active encryption key. Preserve it for recovery.");
+    }
+
+    private static string? RequireKey(string data) {
+        var external = Environment.GetEnvironmentVariable("SWITCHBOARD_SECRET_KEY")
+            ?? Environment.GetEnvironmentVariable("HUB_SECRET_KEY");
+        if (!string.IsNullOrEmpty(external)) return null;
+        var path = Path.Combine(data, "secret.key");
+        if (!RuntimeRetention.HasKind(path, 0))
+            throw new IOException("The Switchboard encryption key (secret.key) is unavailable. Restore it before continuing.");
+        var value = File.ReadAllText(path).Trim();
+        if (value.Length != 64 || !value.All(Uri.IsHexDigit))
+            throw new IOException("The Switchboard encryption key (secret.key) is invalid. Restore it before continuing.");
+        return value.ToUpperInvariant();
     }
 
     private static bool HasDatabase(string data) => new[] { "switchboard.db", "hub.db" }
@@ -142,6 +160,14 @@ internal static class RuntimeSelection {
             snapshot.Created != Directory.GetCreationTimeUtc(path) || snapshot.Files is not { Count: > 0 }) return false;
         files = snapshot.Files;
         return true;
+    }
+
+    internal static void RemoveSnapshotSidecar(string root, string name, DateTime created) {
+        var file = Path.Combine(root, name + ".native.json");
+        var record = Read(file);
+        if (record.ValueKind == JsonValueKind.Object && record.Deserialize<Snapshot>() is { } snapshot &&
+            snapshot.Kind == SnapshotKind && snapshot.Name == name && snapshot.Created == created)
+            File.Delete(file);
     }
 
     internal static void Select(Settings settings, Pending pending, Action<Settings>? saveSettings) {
@@ -163,7 +189,7 @@ internal static class RuntimeSelection {
         return selected;
     }
 
-    internal static void Confirm(Settings settings, string runtime) {
+    internal static Pending ValidateConfirmation(Settings settings, string runtime) {
         var pending = ReadPending(settings) ?? throw new IOException("The runtime installation journal disappeared before confirmation.");
         ValidatePending(settings, pending);
         var core = Read(Path.Combine(settings.StatePath, "journal.json"));
@@ -172,6 +198,11 @@ internal static class RuntimeSelection {
         var selected = Field(Read(Path.Combine(settings.StatePath, "current.json")), "release");
         if (selected == null || !Maintenance.Same(selected, runtime) || !Maintenance.Same(pending.Settings.RuntimePath!, runtime))
             throw new IOException("The runtime selection changed before startup confirmation.");
+        return pending;
+    }
+
+    internal static void Confirm(Settings settings, string runtime) {
+        var pending = ValidateConfirmation(settings, runtime);
         if (pending.Rollback is { } rollback) {
             var pointer = Path.Combine(settings.StatePath, "current.json");
             var selection = Read(pointer);

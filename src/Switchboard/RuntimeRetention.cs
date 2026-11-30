@@ -40,12 +40,17 @@ internal static class RuntimeRetention {
             var protectedPaths = retained.SelectMany(ProtectedPaths).ToArray();
             PruneDirectory(state, "releases", ReleaseName, protectedPaths, IsPreparedRelease);
             PruneDirectory(state, "backups", BackupName, protectedPaths, (path, match) => {
-                if (match.Length == 36)
-                    return RuntimeSelection.TrySnapshot(state, path, out var files) && Maintenance.Matches(path, files);
+                if (match.Length == 36) {
+                    if (!RuntimeSelection.TrySnapshot(state, path, out var files)) return false;
+                    RejectSnapshotReparsePoints(path);
+                    return Maintenance.Matches(path, files);
+                }
                 if (!legacy.Contains(match.Value)) return false;
                 var control = RuntimeSelection.Read(Path.Combine(path, "update-control.json"));
-                return control.ValueKind == JsonValueKind.Object && control.TryGetProperty("job", out var job)
-                    && Matches(job, "id", match.Value);
+                if (control.ValueKind != JsonValueKind.Object || !control.TryGetProperty("job", out var job) ||
+                    !Matches(job, "id", match.Value)) return false;
+                RejectSnapshotReparsePoints(path);
+                return true;
             });
         } catch (Exception error) when (IsCleanupError(error)) {
             Report(state, error);
@@ -102,13 +107,23 @@ internal static class RuntimeRetention {
         var payload = Path.Combine(directory, "payload");
         if (Path.Exists(payload)) {
             if (!HasKind(payload, FileAttributes.Directory) || Directory.GetCreationTimeUtc(payload) != retired.Created) return;
+            if (kind == "backups") RejectSnapshotReparsePoints(payload);
             Directory.Delete(payload, recursive: true);
-            if (kind == "backups" && retired.Name.Length == 36 && !Path.Exists(Path.Combine(root, retired.Name))) {
-                var owner = Path.Combine(root, retired.Name + ".native.json");
-                if (HasKind(owner, 0)) File.Delete(owner);
-            }
+        }
+        if (kind == "backups" && retired.Name.Length == 36 && !Path.Exists(Path.Combine(root, retired.Name))) {
+            RuntimeSelection.RemoveSnapshotSidecar(root, retired.Name, retired.Created);
         }
         Directory.Delete(directory, recursive: true);
+    }
+
+    private static void RejectSnapshotReparsePoints(string directory) {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(directory)) {
+            var attributes = File.GetAttributes(entry);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Obsolete snapshot contains reparse points and was preserved.");
+            if ((attributes & FileAttributes.Directory) != 0)
+                RejectSnapshotReparsePoints(entry);
+        }
     }
 
     private static bool IsPreparedRelease(string path, Match name) {
