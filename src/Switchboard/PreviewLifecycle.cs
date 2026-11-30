@@ -7,8 +7,9 @@ namespace Switchboard;
 internal static class PreviewLifecycle {
     internal static string? SelectedRuntime(Settings settings) {
         var pointer = Path.Combine(settings.StatePath, "current.json");
-        return File.Exists(pointer) ? JsonDocument.Parse(File.ReadAllText(pointer)).RootElement.GetProperty("release").GetString()
-            ?? throw new Exception("The selected runtime metadata needs repair.") : settings.RuntimePath;
+        var current = RuntimeSelection.Read(pointer);
+        return current.ValueKind == JsonValueKind.Undefined ? settings.RuntimePath : RuntimeSelection.Field(current, "release")
+            ?? throw new IOException("The selected runtime metadata needs repair.");
     }
     internal static bool Supports(string runtime) {
         var file = Path.Combine(runtime, "build-info.json");
@@ -44,15 +45,18 @@ internal static class PreviewLifecycle {
         Task.WhenAll(output, error).GetAwaiter().GetResult();
         if (helper.ExitCode != 0) throw new Exception("Could not retire the existing preview store. Check storage and retry.");
     }
-    internal static void RecoverSelection(Settings current, Settings pending, RuntimeRetention? retention = null) {
+    internal static void RecoverSelection(Settings current, Settings pending) {
         if (pending.RuntimePath == null || !File.Exists(Path.Combine(pending.RuntimePath, "runtime.json")))
             throw new Exception("Installation recovery requires inspection. Preserve both folders.");
         // Keep current.json pointing at the last capable helper until retirement is durable.
         // Replaying this after a crash only skips bindings already acknowledged by that helper.
         if (!Supports(pending.RuntimePath)) Retire(current);
-        Settings.Atomic(Path.Combine(current.StatePath, "current.json"), JsonSerializer.Serialize(new {
-            release = pending.RuntimePath, previous = retention?.Previous, backup = retention?.Backup
-        }));
+        var pointer = Path.Combine(current.StatePath, "current.json");
+        var selected = RuntimeSelection.Read(pointer);
+        var previous = RuntimeSelection.Field(selected, "previous");
+        var backup = RuntimeSelection.Field(selected, "backup");
+        if (previous == null && backup == null) RuntimeSelection.Write(pointer, new { release = pending.RuntimePath });
+        else RuntimeSelection.Write(pointer, new { release = pending.RuntimePath, previous, backup });
     }
     internal static void ResetCopiedIdentity(string statePath) {
         var file = Path.Combine(statePath, "activity-preview-control.json");

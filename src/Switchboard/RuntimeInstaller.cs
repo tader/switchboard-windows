@@ -12,7 +12,19 @@ public static class RuntimeInstaller {
     public static string Arch => RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64";
     private static readonly HttpClient client = new() { Timeout = TimeSpan.FromMinutes(10), DefaultRequestHeaders = { { "User-Agent", "switchboard-windows" } } };
     public static async Task<JsonElement[]> Releases(int page=1,CancellationToken cancellation=default) => JsonSerializer.Deserialize<JsonElement[]>(await GithubApi.Get("https://api.github.com/repos/tader/switchboard/releases?per_page=100&page="+page,cancellation))!;
-    public static SqliteConnection Lease(string file) { var db = new SqliteConnection($"Data Source={file};Default Timeout=1;Pooling=False"); db.Open(); using var cmd = db.CreateCommand(); cmd.CommandText = "CREATE TABLE IF NOT EXISTS lease(id INTEGER); BEGIN EXCLUSIVE;"; cmd.ExecuteNonQuery(); return db; }
+    public static SqliteConnection Lease(string file) {
+        var db = new SqliteConnection($"Data Source={file};Default Timeout=1;Pooling=False");
+        try {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "CREATE TABLE IF NOT EXISTS lease(id INTEGER); BEGIN EXCLUSIVE;";
+            cmd.ExecuteNonQuery();
+            return db;
+        } catch {
+            db.Dispose();
+            throw;
+        }
+    }
     internal static async Task<string> SelectedTag(string channel, string? pin, CancellationToken cancellation = default) {
         var releases = await Releases(1,cancellation);
         var name = $"runtime-win32-{Arch}.json";
@@ -64,7 +76,7 @@ public static class RuntimeInstaller {
             if(package.GetProperty("managedUpgradeProtocol").GetInt32()!=1 || package.GetProperty("version").GetString()!=manifest.GetProperty("version").GetString() || info.GetProperty("version").GetString()!=manifest.GetProperty("version").GetString())throw new Exception("Incompatible runtime build metadata.");
             if(info.GetProperty("revision").GetString()!=revision || info.GetProperty("platform").GetString()!="win32" || info.GetProperty("arch").GetString()!=Arch || !File.Exists(Path.Combine(stage,"bin","node.exe"))) throw new Exception("Runtime identity mismatch.");
             using var controller=Lease(Path.Combine(settings.StatePath,"controller-lease.db"));
-            Settings.PrivateFolder(settings.DataPath);
+            RuntimeSelection.EnsureData(settings);
             using var server=Lease(Path.Combine(settings.DataPath,".server-lease.db"));
             if(File.Exists(Path.Combine(settings.DataPath,".server-lock"))) throw new Exception("A server lock remains. Preserve the folders and resolve the previous instance before installing.");
             var coreJournal=Path.Combine(settings.StatePath,"journal.json");
@@ -74,12 +86,10 @@ public static class RuntimeInstaller {
                 var state=JsonDocument.Parse(File.ReadAllText(control)).RootElement;
                 if(state.TryGetProperty("job",out var job)&&job.ValueKind==JsonValueKind.Object&&job.TryGetProperty("state",out var phase)&&phase.GetString() is not ("succeeded" or "rolled-back" or "failed" or "cancelled"))throw new Exception("Cancel or recover the existing server update before installing another runtime.");
             }
-            var selectionJournal = Path.Combine(settings.StatePath, "runtime-install.json");
-            if (File.Exists(selectionJournal)) throw new IOException("Recover the pending runtime selection before installing another runtime.");
-            var previous = PreviewLifecycle.SelectedRuntime(settings);
-            var backup=Path.Combine(settings.StatePath,"backups",Guid.NewGuid().ToString()); Copy(settings.DataPath,backup);
-            var rehearsal=Path.Combine(settings.StatePath,"rehearsal-"+Guid.NewGuid()); Copy(backup,rehearsal);
+            var rollback = RuntimeSelection.PrepareRollback(settings);
+            var rehearsal = Path.Combine(settings.StatePath, "rehearsal-" + Guid.NewGuid());
             try {
+                Copy(settings.DataPath, rehearsal);
                 var psi=new ProcessStartInfo(Path.Combine(stage,"bin","node.exe")) {WorkingDirectory=stage,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
                 psi.Environment["SWITCHBOARD_DATA_DIR"]=rehearsal; psi.Environment.Remove("NODE_OPTIONS");
                 foreach(var arg in new[]{"--input-type=module","-e","const m=await import('./server/db.ts');m.initDb();m.db.close()"}) psi.ArgumentList.Add(arg);
@@ -91,23 +101,9 @@ public static class RuntimeInstaller {
             cancellation.ThrowIfCancellationRequested();
             File.WriteAllText(Path.Combine(stage,"runtime.json"),manifest.GetRawText()); File.WriteAllText(Path.Combine(stage,".prepared"),"");
             var final=Path.Combine(settings.StatePath,"releases",revision+"-"+Guid.NewGuid()); Directory.Move(stage,final);
-            var pending = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(settings))!;
-            pending.RuntimePath=final;pending.Configured=true;
-            var retention = new RuntimeRetention(previous, backup);
-            var intent = JsonSerializer.SerializeToNode(pending)!.AsObject();
-            intent["retention"] = JsonSerializer.SerializeToNode(retention);
-            Settings.Atomic(selectionJournal, intent.ToJsonString());
-            if (saveSettings == null) PreviewLifecycle.RecoverSelection(settings, pending, retention);
-            else CommitSelection(settings, pending, selectionJournal, retention, saveSettings);
+            RuntimeSelection.Stage(settings, final, rollback, saveSettings);
             return final;
         } finally { await Settings.RemoveFolder(stage); }
-    }
-    // The caller holds both updater leases through settings persistence and pruning.
-    internal static void CommitSelection(Settings current, Settings pending, string journal, RuntimeRetention? retention, Action<Settings> saveSettings) {
-        PreviewLifecycle.RecoverSelection(current, pending, retention);
-        saveSettings(pending);
-        File.Delete(journal);
-        retention?.Prune(current.StatePath, pending.RuntimePath!);
     }
     public static void Copy(string source,string target,bool root=true) {
         Settings.PrivateFolder(target);

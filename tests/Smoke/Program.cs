@@ -62,6 +62,7 @@ class Program {
               }
             });
             """);
+        Directory.CreateDirectory(Path.Combine(root, "AttentionData"));
         using var manager=new Manager(new Settings {
             RuntimePath=runtime, Configured=true,
             DataPath=Path.Combine(root,"AttentionData"), StatePath=Path.Combine(root,"AttentionState")
@@ -290,10 +291,12 @@ class Program {
                 RelocationChecks.Run(Path.Combine(root,"RelocationRecovery"),Path.GetFullPath(args[1]));
                 PreviewChecks.Run(Path.Combine(root,"PreviewLifecycle"),Path.GetFullPath(args[1]));
                 RuntimeRetentionChecks.CheckPruning(Path.Combine(root, "RuntimeRetention"));
-                RuntimeRetentionChecks.CheckCommit(Path.Combine(root, "RuntimeRetentionCommit"));
+                RuntimeRetentionChecks.CheckRestart(Path.Combine(root, "RuntimeRetentionRestart"));
+                RuntimeRetentionChecks.CheckFailedLaunch(Path.Combine(root, "RuntimeRetentionLaunch"), Path.GetFullPath(args[1]), Wait);
                 Console.WriteLine("Starting native manager/core lifecycle checks");
                 var socket=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);socket.Start();var port=((System.Net.IPEndPoint)socket.LocalEndpoint).Port;socket.Stop();
                 var owned=new Settings{DataPath=Path.Combine(root,"OwnedData"),StatePath=Path.Combine(root,"OwnedState"),RuntimePath=Path.GetFullPath(args[1]),Configured=true,Port=port,BrowserUrl=$"http://127.0.0.1:{port}"};
+                Directory.CreateDirectory(owned.DataPath);
                 using var local=new Manager(owned);string? setup=null;local.AccountBrowserOpener=value=>setup=value;
                 Wait(local.Start());
                 Wait(Task.Run(async()=>{var until=DateTime.UtcNow.AddSeconds(90);while(!local.Status.StartsWith("Running")){if(local.Error!=null)throw new Exception(local.Error);if(DateTime.UtcNow>until)throw new Exception("Native startup timed out");await Task.Delay(100);}}));

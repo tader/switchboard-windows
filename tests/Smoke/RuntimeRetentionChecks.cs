@@ -7,82 +7,212 @@ internal static class RuntimeRetentionChecks {
         if (!condition) throw new Exception(message);
     }
 
-    private static string Folder(string state, string parent, string name) =>
-        Directory.CreateDirectory(Path.Combine(state, parent, name)).FullName;
+    private static string Folder(string root, string name) =>
+        Directory.CreateDirectory(Path.Combine(root, name)).FullName;
 
-    private static string Prepared(string state, char revisionDigit, bool legacy = false) {
-        var revision = new string(revisionDigit, 40);
-        var path = Folder(state, "releases", legacy ? revision : $"{revision}-{Guid.NewGuid()}");
+    private static string Prepared(string state, char digit, bool api = false) {
+        var revision = new string(digit, 40);
+        var path = Folder(Folder(state, "releases"), api ? revision : $"{revision}-{Guid.NewGuid()}");
         File.WriteAllText(Path.Combine(path, ".prepared"), "");
-        File.WriteAllText(Path.Combine(path, "runtime.json"), JsonSerializer.Serialize(
-            new { origin = "tader/switchboard", platform = "win32", revision }));
+        RuntimeSelection.Write(Path.Combine(path, "runtime.json"), new { origin = "tader/switchboard", platform = "win32", revision });
         return path;
     }
 
-    internal static void CheckPruning(string state) {
-        var previous = Prepared(state, 'a', legacy: true);
-        var active = Prepared(state, 'b');
-        var old = Prepared(state, 'c');
-        var oldCore = Prepared(state, 'd', legacy: true);
-        var pendingDownload = Folder(state, "releases", $"{Guid.NewGuid()}.partial");
-        var foreign = Folder(state, "releases", new string('e', 40));
-        var invalid = Prepared(state, 'f');
-        var manifest = Path.Combine(invalid, "runtime.json");
-        var validManifest = File.ReadAllText(manifest);
-        File.WriteAllText(manifest, "{");
-
-        var previousSnapshot = Folder(state, "backups", Guid.NewGuid().ToString());
-        var snapshotDb = Path.Combine(previousSnapshot, "switchboard.db");
-        File.WriteAllText(snapshotDb, "data before the update");
-        var oldSnapshot = Folder(state, "backups", Guid.NewGuid().ToString());
-        var oldCoreSnapshot = Folder(state, "backups", new string('1', 32));
-        File.WriteAllText(Path.Combine(oldCoreSnapshot, "switchboard.db"), "old core snapshot");
-        var unrelated = Folder(state, "backups", new string('2', 32));
-        var file = Path.Combine(state, "backups", Guid.NewGuid().ToString());
-        File.WriteAllText(file, "unrelated file");
-        var interruptedDeletion = Folder(state, "releases", $".obsolete-{new string('3', 40)}");
-
-        var retention = new RuntimeRetention(previous, previousSnapshot);
-        retention.Prune(state, active);
-        Require(new[] { old, oldCore, oldSnapshot, oldCoreSnapshot, interruptedDeletion }.All(path => !Directory.Exists(path)),
-            "Obsolete native, shared or interrupted cleanup artifacts remain.");
-        Require(new[] { active, previous, pendingDownload, foreign, unrelated, invalid }.All(Directory.Exists) && File.Exists(file),
-            "Cleanup removed a retained runtime, staging folder, unrelated artifact or unreadable release.");
-        Require(File.ReadAllText(snapshotDb) == "data before the update", "Rollback snapshot was changed.");
-        Require(File.Exists(Path.Combine(state, "runtime-cleanup.log")), "The cleanup failure was not logged.");
-
-        File.WriteAllText(manifest, validManifest);
-        retention.Prune(state, active);
-        retention.Prune(state, active);
-        Require(!Directory.Exists(invalid) && Directory.Exists(previous) && Directory.Exists(active) && File.Exists(snapshotDb),
-            "Retry did not remove the remaining obsolete artifact while retaining rollback.");
+    private static Settings Fixture(string root, string? previous) {
+        var state = Folder(root, "state");
+        var data = Folder(root, "data");
+        File.WriteAllText(Path.Combine(data, "switchboard.db"), "database");
+        File.WriteAllText(Path.Combine(data, "master.key"), "key");
+        File.WriteAllText(Path.Combine(Folder(data, "browser-profile"), "profile"), "profile");
+        return new Settings { DataPath = data, StatePath = state, RuntimePath = previous, Configured = previous != null };
     }
 
-    internal static void CheckCommit(string state) {
-        var previous = Prepared(state, 'a');
-        var active = Prepared(state, 'b');
-        var obsolete = Prepared(state, 'c');
-        var snapshot = Folder(state, "backups", Guid.NewGuid().ToString());
-        var obsoleteSnapshot = Folder(state, "backups", Guid.NewGuid().ToString());
-        var journal = Path.Combine(state, "runtime-install.json");
-        File.WriteAllText(journal, "{}");
-        var current = new Settings { StatePath = state, RuntimePath = previous };
-        var pending = new Settings { StatePath = state, RuntimePath = active };
-        var retention = new RuntimeRetention(previous, snapshot);
-        try {
-            RuntimeInstaller.CommitSelection(current, pending, journal, retention, _ => throw new IOException("Fixture save failure"));
-            throw new Exception("The settings failure was ignored.");
-        } catch (IOException error) when (error.Message == "Fixture save failure") {}
-        Require(File.Exists(journal) && new[] { previous, active, obsolete, snapshot, obsoleteSnapshot }.All(Directory.Exists),
-            "A failed commit discarded artifacts or its recovery journal.");
+    private static void Leased(Settings settings, Action action) {
+        using var controller = RuntimeInstaller.Lease(Path.Combine(settings.StatePath, "controller-lease.db"));
+        using var server = RuntimeInstaller.Lease(Path.Combine(settings.DataPath, ".server-lease.db"));
+        action();
+    }
 
-        RuntimeInstaller.CommitSelection(current, pending, journal, retention, _ => {});
-        using var selection = JsonDocument.Parse(File.ReadAllText(Path.Combine(state, "current.json")));
-        Require(selection.RootElement.GetProperty("release").GetString() == active &&
-            selection.RootElement.GetProperty("previous").GetString() == previous &&
-            selection.RootElement.GetProperty("backup").GetString() == snapshot,
-            "The committed selection did not record the rollback runtime and snapshot.");
-        Require(!File.Exists(journal) && !Directory.Exists(obsolete) && !Directory.Exists(obsoleteSnapshot) &&
-            new[] { previous, active, snapshot }.All(Directory.Exists), "Recovered commit did not apply retention.");
+    private static string Success(Settings settings) => Path.Combine(settings.StatePath, "last-success.json");
+
+    private static void ApiUpgrade(Settings settings, string previous, string release, char idDigit) {
+        // Materialize the shared controller's durable records and snapshot layout.
+        var id = new string(idDigit, 32);
+        var snapshot = Path.Combine(settings.StatePath, "backups", id);
+        RuntimeSelection.Write(Path.Combine(settings.DataPath, "update-control.json"), new { job = new { id, state = "succeeded" } });
+        RuntimeInstaller.Copy(settings.DataPath, snapshot);
+        var job = new { job = new { id }, phase = "succeeded", previous, target = release, backup = snapshot };
+        RuntimeSelection.Write(Path.Combine(Folder(settings.StatePath, "history"), id + ".json"), job);
+        RuntimeSelection.Write(Path.Combine(settings.StatePath, "journal.json"), job);
+        RuntimeSelection.Write(Path.Combine(settings.StatePath, "current.json"), new { release });
+        RuntimeSelection.Write(Success(settings), new { jobId = id, release, previous, backup = snapshot });
+    }
+
+    private static string Restore(Settings settings, string expected, string root) {
+        var record = RuntimeSelection.Read(Success(settings));
+        var previous = RuntimeSelection.Field(record, "previous");
+        Require(previous == expected && File.Exists(Path.Combine(previous!, "runtime.json")), "Rollback runtime is missing.");
+        var backup = RuntimeSelection.Field(record, "backup")!;
+        var destination = Path.Combine(root, Guid.NewGuid().ToString());
+        RuntimeInstaller.Copy(backup, destination);
+        Require(File.ReadAllText(Path.Combine(destination, "switchboard.db")) == "database" &&
+            File.ReadAllText(Path.Combine(destination, "master.key")) == "key" &&
+            File.ReadAllText(Path.Combine(destination, "browser-profile", "profile")) == "profile",
+            "The recorded snapshot did not restore its database, key and profile.");
+        return backup;
+    }
+
+    internal static void CheckPruning(string root) {
+        var state = Folder(root, "state");
+        var initial = Prepared(state, 'a');
+        var api = Prepared(state, 'b', api: true);
+        var native = Prepared(state, 'c');
+        var secondApi = Prepared(state, 'd', api: true);
+        var final = Prepared(state, 'e');
+        var settings = Fixture(root, initial);
+        var backups = Folder(state, "backups");
+        var releases = Path.Combine(state, "releases");
+        var ambiguousGuid = Folder(backups, Guid.NewGuid().ToString());
+        var ambiguousLegacy = Folder(backups, new string('7', 32));
+        File.WriteAllText(Path.Combine(ambiguousLegacy, "switchboard.db"), "manual export");
+        RuntimeSelection.Write(Path.Combine(Folder(state, "history"), new string('7', 32) + ".json"),
+            new { job = new { id = new string('7', 32) }, phase = "succeeded", backup = ambiguousLegacy });
+        var fakeTombstone = Folder(releases, ".settings-retired-" + Guid.NewGuid().ToString("N"));
+        Folder(fakeTombstone, "payload");
+        var old = Prepared(state, 'f');
+        var locked = Path.Combine(old, "locked.txt");
+        File.WriteAllText(locked, "locked");
+        string apiBackup = "";
+        string nativeBackup = "";
+        using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            Leased(settings, () => ApiUpgrade(settings, initial, api, '1'));
+            apiBackup = Restore(settings, initial, root);
+            Leased(settings, () => {
+                RuntimeSelection.Stage(settings, native, RuntimeSelection.PrepareRollback(settings), null);
+                RuntimeSelection.Confirm(settings, native);
+            });
+            nativeBackup = Restore(settings, api, root);
+            Require(!Directory.Exists(apiBackup) && !Directory.Exists(initial), "Superseded API artifacts remain.");
+            Require(File.Exists(Path.Combine(state, "runtime-cleanup.log")), "The sharing violation was not reported.");
+        }
+
+        Leased(settings, () => ApiUpgrade(settings, native, secondApi, '2'));
+        var secondApiBackup = Restore(settings, native, root);
+        // Use a conflicting legacy pointer field and an unresolved history entry.
+        var unresolved = Prepared(state, '9');
+        RuntimeSelection.Write(Path.Combine(state, "current.json"), new { release = secondApi, previous = unresolved });
+        RuntimeSelection.Write(Path.Combine(state, "history", "unresolved.json"), new { phase = "recovery-required", backup = nativeBackup });
+        Leased(settings, () => {
+            RuntimeSelection.Stage(settings, final, RuntimeSelection.PrepareRollback(settings), null);
+            RuntimeSelection.Confirm(settings, final);
+        });
+        Restore(settings, secondApi, root);
+        Require(!Directory.Exists(secondApiBackup) && !Directory.Exists(native) && !Directory.Exists(old) &&
+            !Directory.EnumerateDirectories(releases, ".settings-retired-*").Any(path => path != fakeTombstone),
+            "Cleanup failed to retry the Windows sharing violation.");
+        Require(new[] { ambiguousGuid, ambiguousLegacy, fakeTombstone, unresolved, nativeBackup, secondApi, final }.All(Directory.Exists),
+            "Cleanup removed an ambiguous entry or an unresolved reference.");
+    }
+
+    internal static void CheckRestart(string root) {
+        var state = Folder(root, "state");
+        var previous = Prepared(state, 'a');
+        var candidate = Prepared(state, 'b');
+        var settings = Fixture(root, previous);
+        var journal = Path.Combine(state, RuntimeSelection.Journal);
+        RuntimeSelection.Rollback rollback = null!;
+        Leased(settings, () => {
+            rollback = RuntimeSelection.PrepareRollback(settings);
+            RuntimeSelection.Stage(settings, candidate, rollback, null);
+        });
+        var original = File.ReadAllText(journal);
+        var movedData = settings.DataPath + "-offline";
+        Directory.Move(settings.DataPath, movedData);
+        using (var missing = new Manager(settings, _ => throw new Exception("Missing data saved settings.")))
+            Require(missing.Error?.Contains("data folder") == true && !Directory.Exists(settings.DataPath), "Recovery recreated missing data.");
+        Directory.Move(movedData, settings.DataPath);
+
+        var movedSnapshot = rollback.Backup + "-offline";
+        Directory.Move(rollback.Backup!, movedSnapshot);
+        using (var missing = new Manager(settings, _ => throw new Exception("Missing snapshot saved settings.")))
+            Require(missing.Error?.Contains("snapshot") == true, "Recovery accepted a missing snapshot.");
+        Require(File.ReadAllText(journal) == original && !File.Exists(Success(settings)), "Recovery changed the pending or confirmed state.");
+        Directory.Move(movedSnapshot, rollback.Backup!);
+
+        using var recovered = new Manager(settings, _ => {});
+        Require(recovered.Error == null && recovered.Settings.RuntimePath == candidate &&
+            File.ReadAllText(journal) == original && !File.Exists(Success(settings)),
+            "Restart did not replay the real journal while preserving the confirmation boundary.");
+    }
+
+    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait) {
+        var state = Folder(root, "state");
+        var earlier = Prepared(state, 'a');
+        var confirmed = Prepared(state, 'b', api: true);
+        var failed = Prepared(state, 'c');
+        var candidate = Prepared(state, 'd');
+        var settings = Fixture(root, earlier);
+        Leased(settings, () => ApiUpgrade(settings, earlier, confirmed, '1'));
+        var prior = File.ReadAllText(Success(settings));
+
+        void Supervisor(string runtime, bool fail) {
+            File.Copy(Path.Combine(core, "bin", "node.exe"), Path.Combine(Folder(runtime, "bin"), "node.exe"));
+            File.WriteAllText(Path.Combine(Folder(runtime, "updater"), "desktop.ts"), """
+                import { createInterface } from 'node:readline';
+                import { DatabaseSync } from 'node:sqlite';
+                import { join } from 'node:path';
+                const emit = event => console.log(JSON.stringify({ event }));
+                let lease;
+                const lines = createInterface({ input: process.stdin });
+                lines.on('line', line => {
+                  const request = JSON.parse(line);
+                  if (request.action === 'start') {
+                    if (FAIL) { emit('error'); return; }
+                    lease = new DatabaseSync(join(request.settings.stateDir, 'controller-lease.db'));
+                    lease.exec('BEGIN EXCLUSIVE');
+                    emit('started');
+                  } else if (request.action === 'stop' || request.action === 'quit') {
+                    lease?.close();
+                    lease = undefined;
+                    emit('stopped');
+                    if (request.action === 'quit') process.exit(0);
+                  }
+                });
+                """.Replace("FAIL", fail ? "true" : "false"));
+        }
+        Supervisor(failed, true);
+        Supervisor(candidate, false);
+        void Install(Manager manager, string runtime) {
+            manager.RuntimeInstallation = (value, _, _) => {
+                Leased(value, () => RuntimeSelection.Stage(value, runtime, RuntimeSelection.PrepareRollback(value), null));
+                return Task.FromResult(runtime);
+            };
+            wait(manager.InstallAndStart());
+        }
+        void Until(Func<bool> condition) => wait(Task.Run(async () => {
+            var until = DateTime.UtcNow.AddSeconds(20);
+            while (!condition()) {
+                if (DateTime.UtcNow >= until) throw new Exception("Timed out waiting for the supervisor.");
+                await Task.Delay(100);
+            }
+        }));
+        string snapshot;
+        using (var manager = new Manager(settings, _ => {})) {
+            Install(manager, failed);
+            Until(() => manager.Error != null && !manager.Running);
+            var pending = RuntimeSelection.ReadPending(manager.Settings);
+            snapshot = pending!.Rollback!.Backup!;
+            Require(File.ReadAllText(Success(settings)) == prior && Directory.Exists(earlier) && Directory.Exists(failed),
+                "A failed launch changed its prior recovery records.");
+        }
+        File.WriteAllText(Path.Combine(settings.DataPath, "switchboard.db"), "modified by failed runtime");
+        using (var restarted = new Manager(settings, _ => {})) {
+            Install(restarted, candidate);
+            Until(() => restarted.ServerStarted || restarted.Error != null);
+            Require(restarted.ServerStarted, restarted.Error ?? "Replacement did not start.");
+            Require(Restore(settings, confirmed, root) == snapshot && !Directory.Exists(failed) &&
+                !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not retain the last working rollback pair.");
+            wait(restarted.Stop());
+        }
     }
 }

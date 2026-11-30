@@ -5,64 +5,111 @@ using System.Text.RegularExpressions;
 
 namespace Switchboard;
 
-internal sealed record RuntimeRetention(string? Previous, string Backup) {
-    private const string ObsoletePrefix = ".obsolete-";
+internal static class RuntimeRetention {
+    private const string RetiredPrefix = ".settings-retired-";
+    private record Retirement(string Kind, string Name, DateTime Created);
     private const string Revision = "[a-f0-9]{40}";
     private const string LegacyBackup = "[a-f0-9]{32}";
     private const string GuidName = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
     private static readonly Regex ReleaseName = new($@"\A({Revision})(?:-{GuidName})?\z");
     private static readonly Regex BackupName = new($@"\A(?:{GuidName}|{LegacyBackup})\z");
 
-    internal void Prune(string state, string active) {
+    internal static void Prune(string state, string active, RuntimeSelection.Rollback rollback) {
         try {
-            var releases = new[] { active, Previous }.OfType<string>().SelectMany(ProtectedPaths).ToArray();
-            var backups = ProtectedPaths(Backup).ToArray();
-            PruneDirectory(state, "releases", ReleaseName, releases, IsPreparedRelease);
-            PruneDirectory(state, "backups", BackupName, backups, IsSnapshot);
+            var retained = new[] { active, rollback.Previous, rollback.Backup }.OfType<string>()
+                .Concat(rollback.Retain).ToList();
+            var core = RuntimeSelection.Read(Path.Combine(state, "journal.json"));
+            if (!Terminal(core) || RuntimeSelection.Field(core, "phase") != "succeeded")
+                retained.AddRange(RuntimeSelection.References(core));
+            retained.AddRange(RuntimeSelection.References(RuntimeSelection.Read(Path.Combine(state, "current.json"))));
+
+            var legacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var history = Path.Combine(state, "history");
+            if (HasKind(history, FileAttributes.Directory)) {
+                foreach (var file in Directory.GetFiles(history, "*.json")) {
+                    var record = RuntimeSelection.Read(file);
+                    if (!Terminal(record)) retained.AddRange(RuntimeSelection.References(record));
+                    else if (record.TryGetProperty("job", out var job) && RuntimeSelection.Field(job, "id") is { } id &&
+                        Regex.IsMatch(id, $@"\A{LegacyBackup}\z") && Path.GetFileName(file) == id + ".json" &&
+                        RuntimeSelection.Field(record, "backup") is { } backup &&
+                        Maintenance.Same(backup, Path.Combine(state, "backups", id))) {
+                        legacy.Add(id);
+                    }
+                }
+            }
+            var protectedPaths = retained.SelectMany(ProtectedPaths).ToArray();
+            PruneDirectory(state, "releases", ReleaseName, protectedPaths, IsPreparedRelease);
+            PruneDirectory(state, "backups", BackupName, protectedPaths, (path, match) => {
+                if (match.Length == 36)
+                    return RuntimeSelection.TrySnapshot(state, path, out var files) && Maintenance.Matches(path, files);
+                if (!legacy.Contains(match.Value)) return false;
+                var control = RuntimeSelection.Read(Path.Combine(path, "update-control.json"));
+                return control.ValueKind == JsonValueKind.Object && control.TryGetProperty("job", out var job)
+                    && Matches(job, "id", match.Value);
+            });
         } catch (Exception error) when (IsCleanupError(error)) {
             Report(state, error);
         }
     }
+
+    internal static bool Terminal(JsonElement journal) =>
+        RuntimeSelection.Field(journal, "phase") is "succeeded" or "rolled-back" or "failed" or "cancelled";
 
     private static IEnumerable<string> ProtectedPaths(string path) {
         yield return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         yield return Path.TrimEndingDirectorySeparator(Settings.Canonical(path));
     }
 
-    private static void PruneDirectory(string state, string name, Regex pattern, string[] retained, Func<string, Match, bool> owns) {
-        var root = Path.Combine(state, name);
-        try {
-            if (!HasKind(root, FileAttributes.Directory)) return;
-            foreach (var path in Directory.GetDirectories(root)) {
-                try {
-                    var leaf = Path.GetFileName(path);
-                    var obsolete = leaf.StartsWith(ObsoletePrefix, StringComparison.Ordinal);
-                    var match = pattern.Match(obsolete ? leaf[ObsoletePrefix.Length..] : leaf);
-                    if (!match.Success || !HasKind(path, FileAttributes.Directory)) continue;
-                    if (ProtectedPaths(path).Any(candidate => retained.Any(keep =>
-                        keep.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
-                        keep.StartsWith(candidate + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))) continue;
+    private static bool IsRetained(string path, string[] retained) =>
+        ProtectedPaths(path).Any(candidate => retained.Any(keep =>
+            keep.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
+            keep.StartsWith(candidate + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)));
 
-                    var target = path;
-                    if (!obsolete) {
-                        if (!owns(path, match)) continue;
-                        // Record ownership before recursive deletion can remove identifying files.
-                        target = Path.Combine(root, ObsoletePrefix + leaf);
-                        Directory.Move(path, target);
-                    }
-                    Directory.Delete(target, recursive: true);
-                } catch (Exception error) when (IsCleanupError(error)) {
-                    Report(state, error);
+    private static void PruneDirectory(string state, string kind, Regex pattern, string[] retained, Func<string, Match, bool> owns) {
+        var root = Path.Combine(state, kind);
+        if (!HasKind(root, FileAttributes.Directory)) return;
+        foreach (var path in Directory.GetDirectories(root)) {
+            try {
+                if (!HasKind(path, FileAttributes.Directory) || IsRetained(path, retained)) continue;
+                var leaf = Path.GetFileName(path);
+                if (leaf.StartsWith(RetiredPrefix, StringComparison.Ordinal) &&
+                    Guid.TryParseExact(leaf[RetiredPrefix.Length..], "N", out _)) {
+                    RemoveRetired(path, root, kind, pattern, retained);
+                    continue;
                 }
+                var match = pattern.Match(leaf);
+                if (!match.Success || !owns(path, match)) continue;
+
+                // Keep the proof beside the payload so partial deletion cannot erase it.
+                var retired = Path.Combine(root, RetiredPrefix + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(retired);
+                RuntimeSelection.Write(Path.Combine(retired, "retired.json"), new Retirement(kind, leaf, Directory.GetCreationTimeUtc(path)));
+                Directory.Move(path, Path.Combine(retired, "payload"));
+                RemoveRetired(retired, root, kind, pattern, retained);
+            } catch (Exception error) when (IsCleanupError(error)) {
+                Report(state, error);
             }
-        } catch (Exception error) when (IsCleanupError(error)) {
-            Report(state, error);
         }
     }
 
-    private static bool IsSnapshot(string path, Match name) =>
-        // Native settings reserves D-format GUIDs. The shared controller uses 32 hex characters.
-        name.Length == 36 || HasKind(Path.Combine(path, "switchboard.db"), 0) || HasKind(Path.Combine(path, "hub.db"), 0);
+    private static void RemoveRetired(string directory, string root, string kind, Regex pattern, string[] retained) {
+        var marker = Path.Combine(directory, "retired.json");
+        var metadata = RuntimeSelection.Read(marker);
+        if (metadata.ValueKind == JsonValueKind.Undefined || metadata.Deserialize<Retirement>() is not { } retired ||
+            retired.Kind != kind || retired.Name == null || !pattern.IsMatch(retired.Name) ||
+            Directory.GetFileSystemEntries(directory).Any(path => Path.GetFileName(path) is not ("payload" or "retired.json")) ||
+            IsRetained(Path.Combine(root, retired.Name), retained)) return;
+        var payload = Path.Combine(directory, "payload");
+        if (Path.Exists(payload)) {
+            if (!HasKind(payload, FileAttributes.Directory) || Directory.GetCreationTimeUtc(payload) != retired.Created) return;
+            Directory.Delete(payload, recursive: true);
+            if (kind == "backups" && retired.Name.Length == 36 && !Path.Exists(Path.Combine(root, retired.Name))) {
+                var owner = Path.Combine(root, retired.Name + ".native.json");
+                if (HasKind(owner, 0)) File.Delete(owner);
+            }
+        }
+        Directory.Delete(directory, recursive: true);
+    }
 
     private static bool IsPreparedRelease(string path, Match name) {
         var manifest = Path.Combine(path, "runtime.json");
@@ -78,7 +125,7 @@ internal sealed record RuntimeRetention(string? Previous, string Backup) {
     private static bool Matches(JsonElement value, string property, string expected) =>
         value.TryGetProperty(property, out var entry) && entry.ValueKind == JsonValueKind.String && entry.GetString() == expected;
 
-    private static bool HasKind(string path, FileAttributes kind) {
+    internal static bool HasKind(string path, FileAttributes kind) {
         try {
             return (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == kind;
         } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
@@ -87,7 +134,7 @@ internal sealed record RuntimeRetention(string? Previous, string Backup) {
     }
 
     private static bool IsCleanupError(Exception error) =>
-        error is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException;
+        error is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException or InvalidOperationException;
 
     private static void Report(string state, Exception error) {
         var message = $"Runtime cleanup: {error.Message}";
