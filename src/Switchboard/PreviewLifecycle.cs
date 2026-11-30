@@ -7,8 +7,9 @@ namespace Switchboard;
 internal static class PreviewLifecycle {
     internal static string? SelectedRuntime(Settings settings) {
         var pointer = Path.Combine(settings.StatePath, "current.json");
-        return File.Exists(pointer) ? JsonDocument.Parse(File.ReadAllText(pointer)).RootElement.GetProperty("release").GetString()
-            ?? throw new Exception("The selected runtime metadata needs repair.") : settings.RuntimePath;
+        var current = RuntimeSelection.Read(pointer);
+        return current.ValueKind == JsonValueKind.Undefined ? settings.RuntimePath : RuntimeSelection.Field(current, "release")
+            ?? throw new IOException("The selected runtime metadata needs repair.");
     }
     internal static bool Supports(string runtime) {
         var file = Path.Combine(runtime, "build-info.json");
@@ -50,7 +51,15 @@ internal static class PreviewLifecycle {
         // Keep current.json pointing at the last capable helper until retirement is durable.
         // Replaying this after a crash only skips bindings already acknowledged by that helper.
         if (!Supports(pending.RuntimePath)) Retire(current);
-        Settings.Atomic(Path.Combine(current.StatePath, "current.json"), JsonSerializer.Serialize(new { release = pending.RuntimePath }));
+        var pointer = Path.Combine(current.StatePath, "current.json");
+        Settings.Atomic(pointer, SelectionJson(pending.RuntimePath, RuntimeSelection.Read(pointer)));
+    }
+    internal static string SelectionJson(string runtime, JsonElement previousSelection) {
+        var previous = RuntimeSelection.Field(previousSelection, "previous");
+        var backup = RuntimeSelection.Field(previousSelection, "backup");
+        return previous == null && backup == null
+            ? JsonSerializer.Serialize(new { release = runtime })
+            : JsonSerializer.Serialize(new { release = runtime, previous, backup });
     }
     internal static void ResetCopiedIdentity(string statePath) {
         var file = Path.Combine(statePath, "activity-preview-control.json");

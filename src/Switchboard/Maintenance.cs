@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 namespace Switchboard;
 public static class Maintenance {
     public static void RecoverLock(Settings settings) {
-        settings.Validate(); Settings.PrivateFolder(settings.StatePath); Settings.PrivateFolder(settings.DataPath);
+        settings.Validate(); Settings.PrivateFolder(settings.StatePath); RuntimeSelection.EnsureData(settings);
         using var controller = RuntimeInstaller.Lease(Path.Combine(settings.StatePath,"controller-lease.db"));
         using var server = RuntimeInstaller.Lease(Path.Combine(settings.DataPath,".server-lease.db"));
         var file=Path.Combine(settings.DataPath,".server-lock"); if (!File.Exists(file)) return;
@@ -36,15 +36,15 @@ public static class Maintenance {
         var file=Path.Combine(settings.StatePath,"activity-preview-control.json");
         return File.Exists(file)?Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file))):null;
     }
-    static Dictionary<string,string> Inventory(string folder) {
+    internal static Dictionary<string,string> Inventory(string folder) {
         var entries = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         if (!Directory.Exists(folder)) return entries;
-        if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint)) throw new Exception("Relocation requires folders without reparse points.");
+        if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("Folder inventory cannot include reparse points.");
         void Visit(string directory,string prefix,bool root) {
             foreach(var file in Directory.EnumerateFileSystemEntries(directory)) {
                 var name=Path.GetFileName(file);
                 if(name.StartsWith("Singleton") || root && (RelocationMetadata(name) || System.Text.RegularExpressions.Regex.IsMatch(name,@"^(?:[.]server-lease|controller-lease)[.]db(?:-|$)"))) continue;
-                var attrs=File.GetAttributes(file);if(attrs.HasFlag(FileAttributes.ReparsePoint))throw new Exception("Relocation requires folders without reparse points.");
+                var attrs=File.GetAttributes(file);if(attrs.HasFlag(FileAttributes.ReparsePoint))throw new IOException("Folder inventory cannot include reparse points.");
                 var relative=Path.Combine(prefix,name);
                 if(attrs.HasFlag(FileAttributes.Directory)){entries[relative]="directory";Visit(file,relative,false);}
                 else {using var stream=File.OpenRead(file);entries[relative]=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));}
@@ -52,7 +52,7 @@ public static class Maintenance {
         }
         Visit(folder,"",true);return entries;
     }
-    static bool Matches(string folder,Dictionary<string,string> expected) {
+    internal static bool Matches(string folder,Dictionary<string,string> expected) {
         var actual=Inventory(folder);return actual.Count==expected.Count && expected.All(pair=>actual.TryGetValue(pair.Key,out var hash)&&hash==pair.Value);
     }
     static string NewStage(string target) => Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(target)))!, ".switchboard-relocation-"+Guid.NewGuid().ToString("N"));
@@ -76,8 +76,10 @@ public static class Maintenance {
                     throw new Exception("New folders must not overlap either original folder.");
             }
         }
-        Settings.PrivateFolder(old.StatePath);Settings.PrivateFolder(old.DataPath);
+        Settings.PrivateFolder(old.StatePath);RuntimeSelection.EnsureData(old);
         using var controller=RuntimeInstaller.Lease(Path.Combine(old.StatePath,"controller-lease.db"));
+        if (Path.Exists(Path.Combine(old.StatePath, RuntimeSelection.Journal)))
+            throw new IOException("Confirm the pending runtime before moving its folders.");
         using var server=RuntimeInstaller.Lease(Path.Combine(old.DataPath,".server-lease.db"));
         if(File.Exists(Path.Combine(old.DataPath,".server-lock")))throw new Exception("Recover the stopped server lock before moving folders.");
         using var targetController=movingState&&Directory.Exists(next.StatePath)?RuntimeInstaller.Lease(Path.Combine(next.StatePath,"controller-lease.db")):null;

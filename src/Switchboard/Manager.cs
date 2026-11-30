@@ -37,12 +37,15 @@ public sealed class Manager : IDisposable {
         Notify();
     }
     public CancellationTokenSource? Installation { get; private set; }
-    internal Func<Settings, Action<string>, CancellationToken, Task<string>> RuntimeInstallation { get; set; } = RuntimeInstaller.Install;
+    internal Func<Settings, Action<string>, CancellationToken, Task<string>>? RuntimeInstallation { get; set; }
+    internal Action? BeforeRuntimeRestart { get; set; }
+    internal Action<Process>? ServingRuntimeAcknowledged { get; set; }
     private Process? child;
     private Task? reader;
     private readonly SemaphoreSlim commands = new(1);
     private readonly System.Windows.Threading.DispatcherTimer poll = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool stopping;
+    private bool servingNeedsFinalization;
     private TaskCompletionSource<JsonElement>? account;
     private string? accountId;
     private Job job = new();
@@ -53,16 +56,12 @@ public sealed class Manager : IDisposable {
         Settings=settings??global::Switchboard.Settings.Load();
         this.saveSettings=saveSettings;
         Maintenance.RecoverCommittedRelocation(Settings);
-        var journal=Path.Combine(Settings.StatePath,"runtime-install.json");
-        if(File.Exists(journal) && !File.Exists(Path.Combine(Settings.StatePath,Maintenance.RelocationFile))) {
-            using var controller=RuntimeInstaller.Lease(Path.Combine(Settings.StatePath,"controller-lease.db"));
-            using var server=RuntimeInstaller.Lease(Path.Combine(Settings.DataPath,".server-lease.db"));
-            var pending=JsonSerializer.Deserialize<Settings>(File.ReadAllText(journal))!; pending.Validate();
-            PreviewLifecycle.RecoverSelection(Settings, pending);
-            pending.Save();Settings=pending;File.Delete(journal);
+        try { RecoverPendingSelection(); }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) {
+            Error = error.Message;
         }
         poll.Tick += async (_, _) => {
-            if (!Running || Status == "Stopping…") return;
+            if (!ServerStarted) return;
             if (lastStatus != 0 && Environment.TickCount64 - lastStatus > 8000) {
                 ClearAccountStatus();
                 Notify();
@@ -71,6 +70,19 @@ public sealed class Manager : IDisposable {
             catch (IOException) { ClearAccountStatus(); Notify(); }
         };
     }
+    private bool RecoverPendingSelection() {
+        if (!Path.Exists(Path.Combine(Settings.StatePath, RuntimeSelection.Journal)) ||
+            File.Exists(Path.Combine(Settings.StatePath, Maintenance.RelocationFile))) return false;
+        using var controller = RuntimeInstaller.Lease(Path.Combine(Settings.StatePath, "controller-lease.db"));
+        if (RuntimeSelection.ReadPending(Settings) is not { } pending) return false;
+        RuntimeSelection.EnsureData(Settings);
+        using var server = RuntimeInstaller.Lease(Path.Combine(Settings.DataPath, ".server-lease.db"));
+        pending.Settings.Validate();
+        RuntimeSelection.Select(Settings, pending, saveSettings);
+        Settings = pending.Settings;
+        return true;
+    }
+
     private void ClearAccountStatus() {
         lastStatus=0;
         Attention=0;
@@ -88,7 +100,7 @@ public sealed class Manager : IDisposable {
     public async Task Start() {
         if (Busy || Running) return;
         await Work(async () => {
-            if (Settings.RuntimePath == null) await InstallCore();
+            if (Settings.RuntimePath == null && !RecoverPendingSelection()) await InstallCore();
             await Launch();
         });
     }
@@ -100,14 +112,12 @@ public sealed class Manager : IDisposable {
     private async Task Launch() {
         Maintenance.RecoverCommittedRelocation(Settings);
         if (File.Exists(Path.Combine(Settings.StatePath,Maintenance.RelocationFile))) throw new Exception("A folder move is pending. Retry Save Changes with the same destination folders before starting the server.");
-        Settings.Validate(); global::Switchboard.Settings.PrivateFolder(Settings.DataPath); global::Switchboard.Settings.PrivateFolder(Settings.StatePath);
+        Settings.Validate();
+        var needsConfirmation = RecoverPendingSelection();
+        RuntimeSelection.EnsureData(Settings);
+        global::Switchboard.Settings.PrivateFolder(Settings.StatePath);
         var serverEnvironment = GithubApi.ServerEnvironment(Settings, new GithubTokenStore().Read());
-        var pointer = Path.Combine(Settings.StatePath, "current.json");
-        var runtime = Settings.RuntimePath ?? throw new InvalidOperationException("Install a runtime first.");
-        if (File.Exists(pointer)) {
-            using var current = JsonDocument.Parse(File.ReadAllText(pointer));
-            runtime = current.RootElement.GetProperty("release").GetString() ?? throw new InvalidOperationException("Selected runtime is missing.");
-        }
+        var runtime = PreviewLifecycle.SelectedRuntime(Settings) ?? throw new InvalidOperationException("Install a runtime first.");
         var start = new ProcessStartInfo(Path.Combine(runtime, "bin", "node.exe")) { WorkingDirectory = runtime, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         start.ArgumentList.Add("--disable-warning=ExperimentalWarning"); start.ArgumentList.Add("updater/desktop.ts");
         start.Environment.Remove("SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN");
@@ -119,18 +129,38 @@ public sealed class Manager : IDisposable {
         job.Attach(child);
         // Never forward raw stderr, IPC payloads or setup links into logs.
         _ = child.StandardError.ReadToEndAsync();
-        reader = Read(child);
-        await Send(new { action = "start", settings = new { instance = "local-manager", mode = "runtime", runtimePreviewLifecycle = true, dataDir = Settings.DataPath, stateDir = Settings.StatePath, initialRelease = runtime, appUrl = Settings.ControlUrl, env = serverEnvironment } });
+        var request = new { action = "start", settings = new { instance = "local-manager", mode = "runtime", runtimePreviewLifecycle = true, dataDir = Settings.DataPath, stateDir = Settings.StatePath, initialRelease = runtime, appUrl = Settings.ControlUrl, env = serverEnvironment } };
+        reader = Read(child, request, runtime, needsConfirmation);
+        await Send(request);
         poll.Start();
     }
-    private async Task Read(Process process) {
+    private async Task Read(Process process, object startRequest, string runtime, bool needsConfirmation) {
+        var awaitingLease = false;
+        RuntimeSelection.ConfirmationStamp? restartStamp = null;
+        RuntimeSelection.ConfirmationStamp? servingStamp = null;
         try { while (await process.StandardOutput.ReadLineAsync() is { } line) {
             if (line.Length > 1024 * 1024) throw new Exception("Invalid manager response.");
             var before=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState);
             var m = JsonDocument.Parse(line).RootElement;
             switch (m.GetProperty("event").GetString()) {
                 case "started":
-                    if (stopping || Status=="Stopping…") break;
+                    if (disposed || stopping || Status=="Stopping…" || process.HasExited) break;
+                    if (needsConfirmation && restartStamp == null) {
+                        if (awaitingLease) break;
+                        // Older supervisors acknowledge bootstrap while holding the lease.
+                        // Check the rollback snapshot under both leases before the serving start.
+                        awaitingLease = true;
+                        await Send(new { action = "stop" });
+                        break;
+                    }
+                    if (needsConfirmation) {
+                        // This acknowledgement proves readiness, but the supervisor still owns
+                        // the lease. Legacy supervisors finalize only after a clean stop.
+                        servingStamp = restartStamp;
+                        servingNeedsFinalization = true;
+                        needsConfirmation = false;
+                        ServingRuntimeAcknowledged?.Invoke(process);
+                    }
                     Status = "Running on this PC";
                     NeedsAccountSetup = m.TryGetProperty("setupUrl", out var setup) && setup.ValueKind == JsonValueKind.String;
                     if (NeedsAccountSetup) AccountBrowserOpener(setup.GetString()!);
@@ -148,13 +178,54 @@ public sealed class Manager : IDisposable {
                     } else ClearAccountStatus();
                     break;
                 case "server-failed":
+                    servingStamp = null;
+                    if (stopping && servingNeedsFinalization) await Send(new { action = "quit" });
+                    servingNeedsFinalization = false;
                     ClearAccountStatus();
                     Status = "Not running";
                     Error = "The server stopped repeatedly. Check the logs before starting it again.";
                     break;
-                case "stopped": ClearAccountStatus(); Status = "Not running"; break;
+                case "stopped":
+                    if (awaitingLease && !stopping) {
+                        awaitingLease = false;
+                        try {
+                            restartStamp = await Task.Run(() => WithRuntimeLeases(Settings,
+                                () => RuntimeSelection.CaptureConfirmation(Settings, runtime)));
+                            BeforeRuntimeRestart?.Invoke();
+                        } catch (Exception error) {
+                            Error = error.Message;
+                            Status = "Stopping…";
+                            await Send(new { action = "quit" });
+                            break;
+                        }
+                        if (stopping || disposed) break;
+                        await Send(startRequest);
+                    } else {
+                        if (stopping && servingStamp is { } confirmedStartup) {
+                            servingStamp = null;
+                            var settings = Settings;
+                            try {
+                                await Task.Run(() => WithRuntimeLeases(settings, () => {
+                                    RuntimeSelection.Confirm(settings, runtime, confirmedStartup);
+                                    return true;
+                                }));
+                            } catch (Exception error) {
+                                RuntimeRetention.Report(settings.StatePath, error);
+                            }
+                            servingNeedsFinalization = false;
+                            await Send(new { action = "quit" });
+                        }
+                        ClearAccountStatus();
+                        Status = "Not running";
+                    }
+                    break;
                 case "account-result": if (m.GetProperty("requestId").GetString() == accountId) account?.TrySetResult(m.Clone()); break;
                 case "error":
+                    if (stopping && servingNeedsFinalization) {
+                        servingStamp = null;
+                        servingNeedsFinalization = false;
+                        await Send(new { action = "quit" });
+                    }
                     ClearAccountStatus();
                     Error = "The action could not complete. Check folders, port and the recovery journal.";
                     if (Status == "Starting…") {
@@ -165,8 +236,15 @@ public sealed class Manager : IDisposable {
             }
             if(before!=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState))Notify();
         } } catch { Error = "The local manager disconnected. Stop and inspect the recovery journal."; }
-        finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
+        finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){servingNeedsFinalization=false;job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
     }
+    private static T WithRuntimeLeases<T>(Settings settings, Func<T> action) {
+        using var controller = RuntimeInstaller.Lease(Path.Combine(settings.StatePath, "controller-lease.db"));
+        RuntimeSelection.EnsureData(settings);
+        using var server = RuntimeInstaller.Lease(Path.Combine(settings.DataPath, ".server-lease.db"));
+        return action();
+    }
+
     private async Task Send(object message) {
         await commands.WaitAsync(); try { if (child is { HasExited: false }) { await child.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message)); await child.StandardInput.FlushAsync(); } } finally { commands.Release(); }
     }
@@ -178,7 +256,10 @@ public sealed class Manager : IDisposable {
         Status = "Stopping…";
         ClearAccountStatus();
         Notify();
-        try { await Send(new { action = "quit" }); await child!.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));if(reader!=null)await reader; poll.Stop(); child.Dispose(); child = null; Status = "Not running"; Notify(); return true; }
+        try {
+            // Keep the supervisor pipe open until Settings receives the stop acknowledgement.
+            await Send(new { action = servingNeedsFinalization ? "stop" : "quit" });
+            await child!.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));if(reader!=null)await reader; poll.Stop(); child.Dispose(); child = null; Status = "Not running"; Notify(); return true; }
         catch { Error = "Switchboard is still finishing an operation. Wait and retry."; Notify(); return false; }
         finally { stopping=false; }
     }
@@ -209,11 +290,24 @@ public sealed class Manager : IDisposable {
     private async Task InstallCore() {
         if (File.Exists(Path.Combine(Settings.StatePath,Maintenance.RelocationFile))) throw new Exception("A folder move is pending. Retry Save Changes with the same destination folders before installing a runtime.");
         Installation = new CancellationTokenSource();CanCancelInstallation=true;
+        var install = RuntimeInstallation;
+        void Progress(string text) {
+            Status = text;
+            if (text == "Finishing installation…") CanCancelInstallation = false;
+            Notify();
+        }
         string path;
-        try { path = await Task.Run(() => RuntimeInstallation(Settings, text => { Status = text;if(text=="Finishing installation…")CanCancelInstallation=false; Notify(); }, Installation.Token)); }
+        try {
+            path = await Task.Run(() => install == null
+                ? RuntimeInstaller.Install(Settings, Progress, Installation.Token, saveSettings)
+                : install(Settings, Progress, Installation.Token));
+        }
         catch { Status = "Not running"; throw; }
         finally { Installation.Dispose(); Installation = null;CanCancelInstallation=false; }
-        Settings.RuntimePath = path; Settings.Configured = true; saveSettings(Settings); File.Delete(Path.Combine(Settings.StatePath,"runtime-install.json")); Status = "Not running";
+        Settings.RuntimePath = path;
+        Settings.Configured = true;
+        if (install != null) saveSettings(Settings);
+        Status = "Not running";
     }
     public void Dispose() { disposed=true;poll.Stop(); job.Dispose(); child?.Dispose(); }
 }
