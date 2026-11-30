@@ -20,7 +20,10 @@ public static class RuntimeInstaller {
         if (release.ValueKind == JsonValueKind.Undefined) throw new Exception("No compatible Windows runtime is published for this selection yet.");
         return release.GetProperty("tag_name").GetString()!;
     }
-    public static async Task<string> Install(Settings settings, Action<string> progress, CancellationToken cancellation = default) {
+    public static Task<string> Install(Settings settings, Action<string> progress, CancellationToken cancellation = default) =>
+        Install(settings, progress, cancellation, null);
+
+    internal static async Task<string> Install(Settings settings, Action<string> progress, CancellationToken cancellation, Action<Settings>? saveSettings) {
         settings.Validate(); Settings.PrivateFolder(settings.StatePath);
         var tag = await SelectedTag(settings.Channel, settings.Pin, cancellation);
         var name = $"runtime-win32-{Arch}.json";
@@ -71,6 +74,9 @@ public static class RuntimeInstaller {
                 var state=JsonDocument.Parse(File.ReadAllText(control)).RootElement;
                 if(state.TryGetProperty("job",out var job)&&job.ValueKind==JsonValueKind.Object&&job.TryGetProperty("state",out var phase)&&phase.GetString() is not ("succeeded" or "rolled-back" or "failed" or "cancelled"))throw new Exception("Cancel or recover the existing server update before installing another runtime.");
             }
+            var selectionJournal = Path.Combine(settings.StatePath, "runtime-install.json");
+            if (File.Exists(selectionJournal)) throw new IOException("Recover the pending runtime selection before installing another runtime.");
+            var previous = PreviewLifecycle.SelectedRuntime(settings);
             var backup=Path.Combine(settings.StatePath,"backups",Guid.NewGuid().ToString()); Copy(settings.DataPath,backup);
             var rehearsal=Path.Combine(settings.StatePath,"rehearsal-"+Guid.NewGuid()); Copy(backup,rehearsal);
             try {
@@ -87,10 +93,21 @@ public static class RuntimeInstaller {
             var final=Path.Combine(settings.StatePath,"releases",revision+"-"+Guid.NewGuid()); Directory.Move(stage,final);
             var pending = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(settings))!;
             pending.RuntimePath=final;pending.Configured=true;
-            Settings.Atomic(Path.Combine(settings.StatePath,"runtime-install.json"),JsonSerializer.Serialize(pending));
-            PreviewLifecycle.RecoverSelection(settings, pending);
+            var retention = new RuntimeRetention(previous, backup);
+            var intent = JsonSerializer.SerializeToNode(pending)!.AsObject();
+            intent["retention"] = JsonSerializer.SerializeToNode(retention);
+            Settings.Atomic(selectionJournal, intent.ToJsonString());
+            if (saveSettings == null) PreviewLifecycle.RecoverSelection(settings, pending, retention);
+            else CommitSelection(settings, pending, selectionJournal, retention, saveSettings);
             return final;
         } finally { await Settings.RemoveFolder(stage); }
+    }
+    // The caller holds both updater leases through settings persistence and pruning.
+    internal static void CommitSelection(Settings current, Settings pending, string journal, RuntimeRetention? retention, Action<Settings> saveSettings) {
+        PreviewLifecycle.RecoverSelection(current, pending, retention);
+        saveSettings(pending);
+        File.Delete(journal);
+        retention?.Prune(current.StatePath, pending.RuntimePath!);
     }
     public static void Copy(string source,string target,bool root=true) {
         Settings.PrivateFolder(target);

@@ -44,13 +44,15 @@ internal static class PreviewLifecycle {
         Task.WhenAll(output, error).GetAwaiter().GetResult();
         if (helper.ExitCode != 0) throw new Exception("Could not retire the existing preview store. Check storage and retry.");
     }
-    internal static void RecoverSelection(Settings current, Settings pending) {
+    internal static void RecoverSelection(Settings current, Settings pending, RuntimeRetention? retention = null) {
         if (pending.RuntimePath == null || !File.Exists(Path.Combine(pending.RuntimePath, "runtime.json")))
             throw new Exception("Installation recovery requires inspection. Preserve both folders.");
         // Keep current.json pointing at the last capable helper until retirement is durable.
         // Replaying this after a crash only skips bindings already acknowledged by that helper.
         if (!Supports(pending.RuntimePath)) Retire(current);
-        Settings.Atomic(Path.Combine(current.StatePath, "current.json"), JsonSerializer.Serialize(new { release = pending.RuntimePath }));
+        Settings.Atomic(Path.Combine(current.StatePath, "current.json"), JsonSerializer.Serialize(new {
+            release = pending.RuntimePath, previous = retention?.Previous, backup = retention?.Backup
+        }));
     }
     internal static void ResetCopiedIdentity(string statePath) {
         var file = Path.Combine(statePath, "activity-preview-control.json");

@@ -37,7 +37,7 @@ public sealed class Manager : IDisposable {
         Notify();
     }
     public CancellationTokenSource? Installation { get; private set; }
-    internal Func<Settings, Action<string>, CancellationToken, Task<string>> RuntimeInstallation { get; set; } = RuntimeInstaller.Install;
+    internal Func<Settings, Action<string>, CancellationToken, Task<string>>? RuntimeInstallation { get; set; }
     private Process? child;
     private Task? reader;
     private readonly SemaphoreSlim commands = new(1);
@@ -57,9 +57,13 @@ public sealed class Manager : IDisposable {
         if(File.Exists(journal) && !File.Exists(Path.Combine(Settings.StatePath,Maintenance.RelocationFile))) {
             using var controller=RuntimeInstaller.Lease(Path.Combine(Settings.StatePath,"controller-lease.db"));
             using var server=RuntimeInstaller.Lease(Path.Combine(Settings.DataPath,".server-lease.db"));
-            var pending=JsonSerializer.Deserialize<Settings>(File.ReadAllText(journal))!; pending.Validate();
-            PreviewLifecycle.RecoverSelection(Settings, pending);
-            pending.Save();Settings=pending;File.Delete(journal);
+            using var intent = JsonDocument.Parse(File.ReadAllText(journal));
+            var pending = intent.RootElement.Deserialize<Settings>()!;
+            pending.Validate();
+            var retention = intent.RootElement.TryGetProperty("retention", out var metadata)
+                ? metadata.Deserialize<RuntimeRetention>() : null;
+            RuntimeInstaller.CommitSelection(Settings, pending, journal, retention, this.saveSettings);
+            Settings = pending;
         }
         poll.Tick += async (_, _) => {
             if (!Running || Status == "Stopping…") return;
@@ -209,11 +213,27 @@ public sealed class Manager : IDisposable {
     private async Task InstallCore() {
         if (File.Exists(Path.Combine(Settings.StatePath,Maintenance.RelocationFile))) throw new Exception("A folder move is pending. Retry Save Changes with the same destination folders before installing a runtime.");
         Installation = new CancellationTokenSource();CanCancelInstallation=true;
+        var install = RuntimeInstallation;
+        void Progress(string text) {
+            Status = text;
+            if (text == "Finishing installation…") CanCancelInstallation = false;
+            Notify();
+        }
         string path;
-        try { path = await Task.Run(() => RuntimeInstallation(Settings, text => { Status = text;if(text=="Finishing installation…")CanCancelInstallation=false; Notify(); }, Installation.Token)); }
+        try {
+            path = await Task.Run(() => install == null
+                ? RuntimeInstaller.Install(Settings, Progress, Installation.Token, saveSettings)
+                : install(Settings, Progress, Installation.Token));
+        }
         catch { Status = "Not running"; throw; }
         finally { Installation.Dispose(); Installation = null;CanCancelInstallation=false; }
-        Settings.RuntimePath = path; Settings.Configured = true; saveSettings(Settings); File.Delete(Path.Combine(Settings.StatePath,"runtime-install.json")); Status = "Not running";
+        Settings.RuntimePath = path;
+        Settings.Configured = true;
+        if (install != null) {
+            saveSettings(Settings);
+            File.Delete(Path.Combine(Settings.StatePath, "runtime-install.json"));
+        }
+        Status = "Not running";
     }
     public void Dispose() { disposed=true;poll.Stop(); job.Dispose(); child?.Dispose(); }
 }
