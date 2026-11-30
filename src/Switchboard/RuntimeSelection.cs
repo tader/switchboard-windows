@@ -71,7 +71,14 @@ internal static class RuntimeSelection {
         }
         var current = Read(Path.Combine(settings.StatePath, "current.json"));
         var confirmed = Read(Path.Combine(settings.StatePath, LastSuccess));
-        var previous = PreviewLifecycle.SelectedRuntime(settings);
+        // A confirmed API generation is authoritative when an older manager's
+        // Settings fallback is stale and current.json has been lost.
+        var selected = Field(current, "release");
+        var confirmedRelease = Field(confirmed, "release");
+        if (selected != null && confirmedRelease != null &&
+            WindowsRetentionTree.Resolve(selected) != WindowsRetentionTree.Resolve(confirmedRelease))
+            throw new IOException("The current pointer conflicts with the confirmed runtime. Preserve both for recovery.");
+        var previous = selected ?? confirmedRelease ?? settings.RuntimePath;
         if (previous == null) {
             if (confirmed.ValueKind != JsonValueKind.Undefined)
                 throw new IOException("The existing runtime selection is unavailable. Preserve it for recovery.");
@@ -82,6 +89,13 @@ internal static class RuntimeSelection {
         RequireKey(settings.DataPath);
         if (!RuntimeRetention.HasKind(Path.Combine(previous, "runtime.json"), 0))
             throw new IOException("The previous runtime is unavailable. Restore it before updating.");
+
+        if (current.ValueKind == JsonValueKind.Undefined && Field(confirmed, "release") != null) {
+            // Repair the authoritative pointer before PreviewLifecycle or Stage can
+            // consult the stale Settings fallback. Both leases are held here.
+            Write(Path.Combine(settings.StatePath, "current.json"), new { release = previous });
+            current = Read(Path.Combine(settings.StatePath, "current.json"));
+        }
 
         // Preserve conflicting legacy references through the first successful reconciliation.
         var recorded = Field(confirmed, "release");
@@ -98,7 +112,7 @@ internal static class RuntimeSelection {
             throw new IOException("The existing data snapshot could not be verified.");
         Write(Path.Combine(settings.StatePath, "backups", Path.GetFileName(backup) + ".native.json"),
             new Snapshot(SnapshotKind, Path.GetFileName(backup), Directory.GetCreationTimeUtc(backup), files));
-        return new Rollback(previous, backup, retain.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+        return new Rollback(previous, backup, retain.Distinct(StringComparer.Ordinal).ToArray());
     }
 
     internal static void Stage(Settings settings, string runtime, Rollback rollback, Action<Settings>? saveSettings) {
@@ -255,11 +269,13 @@ internal static class RuntimeSelection {
         if (expected != null && expected != ReadConfirmationStamp(settings.StatePath))
             throw new IOException("Updater state changed while the runtime was serving. The pending rollback state was preserved.");
         var pending = ValidateConfirmation(settings, runtime);
+        RuntimeRetention.ValidateRecovery(settings.StatePath);
         if (pending.Rollback is { } rollback) {
             var pointer = Path.Combine(settings.StatePath, "current.json");
             var selection = Read(pointer);
-            var retain = rollback.Retain.Concat(References(selection)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var retain = rollback.Retain.Concat(References(selection)).Distinct(StringComparer.Ordinal).ToArray();
             rollback = rollback with { Retain = retain };
+            RuntimeRetention.Schedule(settings.StatePath, runtime, rollback, pending.Baseline!.IntentId.ToString("D"));
             Write(Path.Combine(settings.StatePath, LastSuccess), new {
                 release = runtime, previous = rollback.Previous, backup = rollback.Backup,
                 settingsIntentId = pending.Baseline!.IntentId.ToString("D"),

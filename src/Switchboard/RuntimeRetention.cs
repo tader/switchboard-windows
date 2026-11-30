@@ -1,144 +1,214 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Switchboard;
 
+// All entry points require the controller lease; startup replay also holds the
+// server lease. A retry authorizes only the original directory objects.
 internal static class RuntimeRetention {
-    private const string RetiredPrefix = ".settings-retired-";
-    private record Retirement(string Kind, string Name, DateTime Created);
-    private const string Revision = "[a-f0-9]{40}";
-    private const string LegacyBackup = "[a-f0-9]{32}";
-    private const string GuidName = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
-    private static readonly Regex ReleaseName = new($@"\A({Revision})(?:-{GuidName})?\z");
-    private static readonly Regex BackupName = new($@"\A(?:{GuidName}|{LegacyBackup})\z");
+    internal const string RetryFile = "windows-retention.json";
+    private record Retry(int Version, string Intent, string Active, RuntimeSelection.Rollback Rollback,
+        WindowsRetentionTree.Identity State, WindowsRetentionTree.Identity? Releases, WindowsRetentionTree.Identity? Backups,
+        WindowsRetentionTree.Identity ActiveIdentity, string ActiveRevision);
 
+    internal static void ValidateRecovery(string state, IEnumerable<string>? additional = null) {
+        using var boundary = WindowsRetentionTree.Pin(state);
+        var paths = AliasPaths(Recovery(boundary).Concat(additional ?? []));
+        using var backups = boundary.ChildDirectory("backups", optional: true);
+        if (backups != null) foreach (var path in paths) {
+            if (Member(backups, path) is { } name)
+                _ = RequiredSnapshot(state, backups, name);
+        }
+    }
+
+    // A receiptless non-native backup may have no sidecar. An existing sidecar
+    // on a referenced GUID snapshot is required state, even when readable but
+    // inconsistent with the payload's identity, creation time or inventory.
+    private static bool RequiredSnapshot(string state, WindowsRetentionTree backups, string name) {
+        if (!Guid.TryParseExact(name, "D", out _)) return false;
+        if (backups.ReadJson(name + ".native.json").ValueKind == JsonValueKind.Undefined) return false;
+        var path = Path.Combine(backups.Path, name);
+        if (!RuntimeSelection.TrySnapshot(state, path, out var files) || !Maintenance.Matches(path, files))
+            throw new IOException("Required native snapshot metadata is inconsistent; recovery was preserved.");
+        return true;
+    }
+
+    private static List<string> Recovery(WindowsRetentionTree boundary) {
+        if (boundary.ReadJson("runtime-retention.json").ValueKind != JsonValueKind.Undefined)
+            throw new IOException("Resolve the pending supervisor retention transaction first.");
+        var core = boundary.ReadJson("journal.json");
+        if (core.ValueKind != JsonValueKind.Undefined && !Terminal(core))
+            throw new IOException("Cleanup deferred during an active controller update.");
+        var retained = new List<string>();
+        if (RuntimeSelection.Field(core, "phase") != "succeeded") retained.AddRange(RuntimeSelection.References(core));
+        using var history = boundary.ChildDirectory("history", optional: true, share: 1);
+        if (history != null) foreach (var name in history.Names().Where(name => name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))) {
+            var record = history.ReadJson(name);
+            if (!Terminal(record)) retained.AddRange(RuntimeSelection.References(record));
+        }
+        return retained;
+    }
+
+    internal static void Schedule(string state, string active, RuntimeSelection.Rollback rollback, string intent) {
+        using var boundary = WindowsRetentionTree.Pin(state);
+        using var releases = boundary.ChildDirectory("releases", optional: true);
+        using var backups = boundary.ChildDirectory("backups", optional: true);
+        ValidateRecovery(state, rollback.Retain.Concat(new[] { rollback.Backup }.OfType<string>()));
+        // Capture the confirmed generation before publishing success. Keep the
+        // directory pinned against replacement while reading its manifest and
+        // atomically persisting this binding under the controller lease.
+        using var selected = WindowsRetentionTree.Pin(active);
+        var revision = Revision(selected);
+        var previous = boundary.ReadJson(RetryFile);
+        if (previous.ValueKind != JsonValueKind.Undefined && previous.Deserialize<Retry>() is { } existing && existing.Intent == intent) {
+            if (existing.Version != 3 || existing.ActiveIdentity == null || existing.ActiveRevision == null)
+                throw new IOException("The existing retry has no confirmed active binding; preserve it for recovery.");
+            CheckRoots(existing, boundary, releases, backups);
+            CheckActive(existing, selected, revision);
+            return;
+        }
+        RuntimeSelection.Write(Path.Combine(state, RetryFile), new Retry(3, intent, active, rollback,
+            boundary.Id, releases?.Id, backups?.Id, selected.Id, revision));
+    }
+
+    private static void CheckRoots(Retry retry, WindowsRetentionTree boundary, WindowsRetentionTree? releases, WindowsRetentionTree? backups) {
+        if (retry.State != boundary.Id || retry.Releases != releases?.Id || retry.Backups != backups?.Id)
+            throw new IOException("Retention roots were replaced. Original retry intent was preserved.");
+    }
+
+    private static string Revision(WindowsRetentionTree active) {
+        var revision = RuntimeSelection.Field(active.ReadJson("runtime.json"), "revision");
+        if (revision is not { Length: 40 } || !revision.All(Uri.IsHexDigit))
+            throw new IOException("The active runtime has no valid manifest revision; retention remains pending.");
+        return revision.ToLowerInvariant();
+    }
+
+    private static void CheckActive(Retry retry, WindowsRetentionTree active, string revision) {
+        if (retry.ActiveIdentity != active.Id || retry.ActiveRevision != revision)
+            throw new IOException("The confirmed active runtime was replaced or its manifest revision changed; retention remains pending.");
+    }
+
+    internal static void Resume(string state) {
+        try { Run(state); } catch (Exception error) when (IsCleanupError(error)) { Report(state, error); }
+    }
+
+    // Explicit sweep used by confirmation and the fixture. Restart never creates
+    // a new intent for whatever directory happens to occupy an old pathname.
     internal static void Prune(string state, string active, RuntimeSelection.Rollback rollback) {
         try {
-            var retained = new[] { active, rollback.Previous, rollback.Backup }.OfType<string>()
-                .Concat(rollback.Retain).ToList();
-            var core = RuntimeSelection.Read(Path.Combine(state, "journal.json"));
-            if (!Terminal(core) || RuntimeSelection.Field(core, "phase") != "succeeded")
-                retained.AddRange(RuntimeSelection.References(core));
-            retained.AddRange(RuntimeSelection.References(RuntimeSelection.Read(Path.Combine(state, "current.json"))));
-
-            var legacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var history = Path.Combine(state, "history");
-            if (HasKind(history, FileAttributes.Directory)) {
-                foreach (var file in Directory.GetFiles(history, "*.json")) {
-                    var record = RuntimeSelection.Read(file);
-                    if (!Terminal(record)) retained.AddRange(RuntimeSelection.References(record));
-                    else if (record.TryGetProperty("job", out var job) && RuntimeSelection.Field(job, "id") is { } id &&
-                        Regex.IsMatch(id, $@"\A{LegacyBackup}\z") && Path.GetFileName(file) == id + ".json" &&
-                        RuntimeSelection.Field(record, "backup") is { } backup &&
-                        Maintenance.Same(backup, Path.Combine(state, "backups", id))) {
-                        legacy.Add(id);
-                    }
-                }
+            using (var boundary = WindowsRetentionTree.Pin(state)) {
+                if (boundary.ReadJson(RetryFile).ValueKind == JsonValueKind.Undefined)
+                    Schedule(state, active, rollback, Guid.NewGuid().ToString());
             }
-            var protectedPaths = retained.SelectMany(ProtectedPaths).ToArray();
-            PruneDirectory(state, "releases", ReleaseName, protectedPaths, IsPreparedRelease);
-            PruneDirectory(state, "backups", BackupName, protectedPaths, (path, match) => {
-                if (match.Length == 36) {
-                    if (!RuntimeSelection.TrySnapshot(state, path, out var files)) return false;
-                    RejectSnapshotReparsePoints(path);
-                    return Maintenance.Matches(path, files);
-                }
-                if (!legacy.Contains(match.Value)) return false;
-                var control = RuntimeSelection.Read(Path.Combine(path, "update-control.json"));
-                if (control.ValueKind != JsonValueKind.Object || !control.TryGetProperty("job", out var job) ||
-                    !Matches(job, "id", match.Value)) return false;
-                RejectSnapshotReparsePoints(path);
-                return true;
-            });
-        } catch (Exception error) when (IsCleanupError(error)) {
-            Report(state, error);
+            Run(state);
+        } catch (Exception error) when (IsCleanupError(error)) { Report(state, error); }
+    }
+
+    private static void Run(string state) {
+        using var boundary = WindowsRetentionTree.Pin(state);
+        var metadata = boundary.ReadJson(RetryFile, out var intentIdentity);
+        if (metadata.ValueKind == JsonValueKind.Undefined) return;
+        if (metadata.Deserialize<Retry>() is not { Version: 3, Active: not null, Rollback: not null, ActiveIdentity: not null, ActiveRevision: not null } retry)
+            throw new IOException("Unsupported Windows retention retry record.");
+        using var releases = boundary.ChildDirectory("releases", optional: true, share: 1);
+        using var backups = boundary.ChildDirectory("backups", optional: true, share: 1);
+        CheckRoots(retry, boundary, releases, backups);
+        if (boundary.ReadJson(RuntimeSelection.Journal).ValueKind != JsonValueKind.Undefined)
+            throw new IOException("Cleanup deferred for an unconfirmed native installation.");
+        var retained = Recovery(boundary);
+        var pointer = boundary.ReadJson("current.json");
+        var success = boundary.ReadJson("last-success.json");
+        if (RuntimeSelection.Field(pointer, "release") != retry.Active || RuntimeSelection.Field(success, "release") != retry.Active ||
+            RuntimeSelection.Field(success, "previous") != retry.Rollback.Previous || RuntimeSelection.Field(success, "backup") != retry.Rollback.Backup)
+            throw new IOException("Retention generation conflicts with confirmed controller state.");
+        // Keep the selected directory available and fixed throughout both sweeps.
+        // Missing/moved runtimes or missing/unreadable manifests retain the intent.
+        using var active = WindowsRetentionTree.Pin(retry.Active, freeze: true);
+        CheckActive(retry, active, Revision(active));
+        var rollback = retry.Rollback;
+        if (rollback.Previous != null || rollback.Backup != null) {
+            if (rollback.Previous == null || rollback.Backup == null ||
+                !HasKind(Path.Combine(rollback.Previous, "runtime.json"), 0) ||
+                !RuntimeSelection.TrySnapshot(state, rollback.Backup, out var files) || !Maintenance.Matches(rollback.Backup, files))
+                throw new IOException("Cleanup requires a verified rollback pair.");
         }
+        retained.AddRange(new[] { retry.Active, rollback.Previous, rollback.Backup }.OfType<string>());
+        retained.AddRange(rollback.Retain);
+        retained.AddRange(RuntimeSelection.References(pointer));
+        var paths = AliasPaths(retained);
+        var plans = new List<(WindowsRetentionTree Root, List<WindowsRetentionTree.Entry> Protected)>();
+        // Resolve and verify every required sidecar before deleting from either root.
+        foreach (var root in new[] { releases, backups }.OfType<WindowsRetentionTree>()) {
+            var entries = new List<WindowsRetentionTree.Entry>();
+            foreach (var path in paths) {
+                if (Member(root, path) is not { } name) continue;
+                if (root.Protect(name) is { } entry) entries.Add(entry);
+                if (root == backups && RequiredSnapshot(state, root, name) && root.Protect(name + ".native.json") is { } sidecar)
+                    entries.Add(sidecar);
+            }
+            plans.Add((root, entries));
+        }
+        var complete = true;
+        foreach (var (root, entries) in plans) {
+            foreach (var name in root.Names()) {
+                try {
+                    if (root.ChildIdentity(name) is { } id && !root.IsProtected(name, id, entries)) root.Remove(name, entries);
+                } catch (Exception error) when (IsCleanupError(error)) { complete = false; Report(state, error); }
+            }
+        }
+        if (complete && intentIdentity != null) boundary.RemoveFile(RetryFile, intentIdentity);
+    }
+
+    private static string? Member(WindowsRetentionTree root, string path) {
+        var prefix = Path.TrimEndingDirectorySeparator(LexicalPath(root.Path)) + Path.DirectorySeparatorChar;
+        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        // Text is only a candidate filter; case-distinct parents must have the
+        // actual configured root identity before any child can be protected.
+        try {
+            using var referenceRoot = WindowsRetentionTree.Pin(path[..(prefix.Length - 1)]);
+            if (referenceRoot.Id != root.Id) return null;
+        } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        return path[prefix.Length..].Split(Path.DirectorySeparatorChar)[0];
+    }
+
+    // Expand every intermediate link, rather than retaining only the first alias
+    // and final target. Filesystem identities, not case folding/NFC, decide which
+    // direct entries survive in a case-sensitive or Unicode-distinct NTFS tree.
+    private static string[] AliasPaths(IEnumerable<string> references) {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Queue<string>(references.Select(LexicalPath));
+        while (pending.TryDequeue(out var path)) {
+            if (!visited.Add(path)) continue;
+            if (visited.Count > 4096) throw new IOException("Recovery alias graph is too large.");
+            var prefix = Path.GetPathRoot(path)!;
+            var parts = path[prefix.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < parts.Length; i++) {
+                prefix = Path.Combine(prefix, parts[i]);
+                FileAttributes attributes;
+                try { attributes = File.GetAttributes(prefix); }
+                catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { break; }
+                if ((attributes & FileAttributes.ReparsePoint) == 0) continue;
+                FileSystemInfo info = (attributes & FileAttributes.Directory) != 0 ? new DirectoryInfo(prefix) : new FileInfo(prefix);
+                var target = info.ResolveLinkTarget(false)?.FullName ?? throw new IOException("Unresolved recovery alias.");
+                pending.Enqueue(LexicalPath(Path.Combine(new[] { target }.Concat(parts[(i + 1)..]).ToArray())));
+                pending.Enqueue(prefix);
+                break;
+            }
+            // Resolve also detects cyclic/broken intermediate reparse chains.
+            visited.Add(WindowsRetentionTree.Resolve(path));
+        }
+        return visited.ToArray();
+    }
+
+    private static string LexicalPath(string path) {
+        var full = Path.GetFullPath(path);
+        if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + full[8..];
+        return full.StartsWith(@"\\?\", StringComparison.Ordinal) ? full[4..] : full;
     }
 
     internal static bool Terminal(JsonElement journal) =>
         RuntimeSelection.Field(journal, "phase") is "succeeded" or "rolled-back" or "failed" or "cancelled";
-
-    private static IEnumerable<string> ProtectedPaths(string path) {
-        yield return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        yield return Path.TrimEndingDirectorySeparator(Settings.Canonical(path));
-    }
-
-    private static bool IsRetained(string path, string[] retained) =>
-        ProtectedPaths(path).Any(candidate => retained.Any(keep =>
-            keep.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
-            keep.StartsWith(candidate + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)));
-
-    private static void PruneDirectory(string state, string kind, Regex pattern, string[] retained, Func<string, Match, bool> owns) {
-        var root = Path.Combine(state, kind);
-        if (!HasKind(root, FileAttributes.Directory)) return;
-        foreach (var path in Directory.GetDirectories(root)) {
-            try {
-                if (!HasKind(path, FileAttributes.Directory) || IsRetained(path, retained)) continue;
-                var leaf = Path.GetFileName(path);
-                if (leaf.StartsWith(RetiredPrefix, StringComparison.Ordinal) &&
-                    Guid.TryParseExact(leaf[RetiredPrefix.Length..], "N", out _)) {
-                    RemoveRetired(path, root, kind, pattern, retained);
-                    continue;
-                }
-                var match = pattern.Match(leaf);
-                if (!match.Success || !owns(path, match)) continue;
-
-                // Keep the proof beside the payload so partial deletion cannot erase it.
-                var retired = Path.Combine(root, RetiredPrefix + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(retired);
-                RuntimeSelection.Write(Path.Combine(retired, "retired.json"), new Retirement(kind, leaf, Directory.GetCreationTimeUtc(path)));
-                Directory.Move(path, Path.Combine(retired, "payload"));
-                RemoveRetired(retired, root, kind, pattern, retained);
-            } catch (Exception error) when (IsCleanupError(error)) {
-                Report(state, error);
-            }
-        }
-    }
-
-    private static void RemoveRetired(string directory, string root, string kind, Regex pattern, string[] retained) {
-        var marker = Path.Combine(directory, "retired.json");
-        var metadata = RuntimeSelection.Read(marker);
-        if (metadata.ValueKind == JsonValueKind.Undefined || metadata.Deserialize<Retirement>() is not { } retired ||
-            retired.Kind != kind || retired.Name == null || !pattern.IsMatch(retired.Name) ||
-            Directory.GetFileSystemEntries(directory).Any(path => Path.GetFileName(path) is not ("payload" or "retired.json")) ||
-            IsRetained(Path.Combine(root, retired.Name), retained)) return;
-        var payload = Path.Combine(directory, "payload");
-        if (Path.Exists(payload)) {
-            if (!HasKind(payload, FileAttributes.Directory) || Directory.GetCreationTimeUtc(payload) != retired.Created) return;
-            if (kind == "backups") RejectSnapshotReparsePoints(payload);
-            Directory.Delete(payload, recursive: true);
-        }
-        if (kind == "backups" && retired.Name.Length == 36 && !Path.Exists(Path.Combine(root, retired.Name))) {
-            RuntimeSelection.RemoveSnapshotSidecar(root, retired.Name, retired.Created);
-        }
-        Directory.Delete(directory, recursive: true);
-    }
-
-    private static void RejectSnapshotReparsePoints(string directory) {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(directory)) {
-            var attributes = File.GetAttributes(entry);
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Obsolete snapshot contains reparse points and was preserved.");
-            if ((attributes & FileAttributes.Directory) != 0)
-                RejectSnapshotReparsePoints(entry);
-        }
-    }
-
-    private static bool IsPreparedRelease(string path, Match name) {
-        var manifest = Path.Combine(path, "runtime.json");
-        if (!HasKind(Path.Combine(path, ".prepared"), 0) || !HasKind(manifest, 0)) return false;
-        using var document = JsonDocument.Parse(File.ReadAllText(manifest));
-        var value = document.RootElement;
-        return value.ValueKind == JsonValueKind.Object
-            && Matches(value, "origin", "tader/switchboard")
-            && Matches(value, "platform", "win32")
-            && Matches(value, "revision", name.Groups[1].Value);
-    }
-
-    private static bool Matches(JsonElement value, string property, string expected) =>
-        value.TryGetProperty(property, out var entry) && entry.ValueKind == JsonValueKind.String && entry.GetString() == expected;
 
     internal static bool HasKind(string path, FileAttributes kind) {
         try {

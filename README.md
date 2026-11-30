@@ -37,3 +37,34 @@ See [release setup](development/releases/README.md) for signing prerequisites. A
 In **Settings → General**, below Updates, optionally save a GitHub personal access token before or after setup. The token is masked while entering and stored for your Windows user in Credential Manager. Choose public repositories only with no additional permissions; see [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens). Use **Save Token** to replace it or **Remove Token** to return to anonymous requests.
 
 The app uses it for server release listings and revision verification. An updated server runtime also uses it only after a rate-limit response during plugin installation, including catalog browsing and dependencies. It is not used for plugin updates, plugin update checks, server updates or a GitHub connection. Token changes affect new desktop requests immediately; stop and start the local server to apply changes there. Older server runtimes ignore the installation token.
+
+The configured updater state's `backups` and `releases` folders are disposable
+storage. After confirmed Settings startup, under the controller lease, Windows
+retains the active runtime, the verified previous runtime and snapshot (including
+its adjacent native metadata), and unresolved recovery references. Every other
+entry, including receiptless directories, loose files and old partial downloads,
+is eligible for removal. Downloads stage in the sibling `.runtime-staging`
+folder until publication under the lease. Cleanup failures are logged in
+`runtime-cleanup.log` without changing the successful update outcome; a versioned
+`windows-retention.json` record retries at manager restart or the next confirmed
+Settings update using current recovery records.
+
+The Windows sweep enumerates and opens children relative to pinned directory
+handles, with no-follow semantics and no write/delete sharing. Staging is pinned
+before its first write and published by handle under the controller lease.
+Linked roots are rejected; child junctions are removed without visiting targets.
+The versioned retry intent records the original state, release and backup root
+identities and the confirmed active directory identity/manifest revision before
+the install journal is cleared. Replaced roots or active generations defer cleanup;
+successful cleanup retires the intent. Recovery history is validated before the
+replacement rollback record is published, and active updates defer replay.
+Protection binds each required parent/name entry to its NTFS identity, using the
+directory's case rules. Extra hard-link names remain disposable. Intermediate
+recovery aliases and resolved native snapshot sidecars remain protected;
+inconsistent required sidecars defer publication and deletion. Restart revalidates
+the active directory identity and confirmed manifest revision before either sweep;
+older retry records without that binding defer safely. Intent retirement only
+removes the verified regular file, without recursive deletion in the state root.
+The native finalizer runs after the serving supervisor releases its controller
+lease; its initial runtime remains the confirmed active runtime. A changed
+controller selection prevents confirmation.

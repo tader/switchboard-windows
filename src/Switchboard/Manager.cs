@@ -60,6 +60,14 @@ public sealed class Manager : IDisposable {
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) {
             Error = error.Message;
         }
+        if (File.Exists(Path.Combine(Settings.StatePath, RuntimeRetention.RetryFile)) &&
+            !File.Exists(Path.Combine(Settings.StatePath, RuntimeSelection.Journal)) &&
+            !File.Exists(Path.Combine(Settings.StatePath, Maintenance.RelocationFile))) {
+            try { WithRuntimeLeases(Settings, () => { RuntimeRetention.Resume(Settings.StatePath); return true; }); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) {
+                RuntimeRetention.Report(Settings.StatePath, error);
+            }
+        }
         poll.Tick += async (_, _) => {
             if (!ServerStarted) return;
             if (lastStatus != 0 && Environment.TickCount64 - lastStatus > 8000) {
