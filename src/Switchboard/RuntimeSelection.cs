@@ -38,6 +38,7 @@ internal static class RuntimeSelection {
         if (RuntimeRetention.HasKind(settings.DataPath, FileAttributes.Directory)) {
             if (Path.Exists(Path.Combine(state, LastSuccess)) && !HasDatabase(settings.DataPath))
                 throw new IOException("The confirmed Switchboard database is unavailable. Restore it before continuing.");
+            Settings.PrivateFolder(settings.DataPath);
             return;
         }
         if (Path.Exists(settings.DataPath) || settings.Configured || settings.RuntimePath != null ||

@@ -153,7 +153,7 @@ public static class Maintenance {
     static void RebaseState(string directory,Settings old,Settings next) {
         void Rewrite(JsonNode? node) {
             if(node is JsonObject obj)foreach(var key in obj.Select(p=>p.Key).ToArray()) {
-                if(key.ToLowerInvariant() is "release" or "previous" or "target" or "backup" or "initialrelease" or "statedir" or "datadir" && obj[key] is JsonValue value && value.TryGetValue<string>(out var text))obj[key]=Rebase(text,old,next);
+                if(key is "release" or "previous" or "target" or "backup" or "initialRelease" or "stateDir" or "dataDir" && obj[key] is JsonValue value && value.TryGetValue<string>(out var text))obj[key]=Rebase(text,old,next);
                 else Rewrite(obj[key]);
             } else if(node is JsonArray array)foreach(var child in array)Rewrite(child);
         }
