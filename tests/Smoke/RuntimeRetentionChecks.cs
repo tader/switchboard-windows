@@ -281,6 +281,11 @@ internal static class RuntimeRetentionChecks {
 
     internal static void CheckReviewRegressions(string root) {
         var state = Folder(root, "state");
+        var releases = Folder(state, "releases");
+        // Case-sensitive NTFS directories contain distinct identities for these names.
+        using (var command = Process.Start(new ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{releases}\" enable") { UseShellExecute = false, CreateNoWindow = true })!) {
+            command.WaitForExit(); Require(command.ExitCode == 0, "Could not enable case-sensitive NTFS fixture.");
+        }
         var previous = Prepared(state, 'a');
         var active = Prepared(state, 'b');
         var settings = Fixture(root, previous);
@@ -310,7 +315,6 @@ internal static class RuntimeRetentionChecks {
         Leased(settings, () => RuntimeSelection.Confirm(settings, active));
         Require(!File.Exists(retry), "Completed cleanup did not retire its retry intent.");
 
-        var releases = Path.Combine(state, "releases");
         var backups = Path.Combine(state, "backups");
         var locked = Path.Combine(backups, "locked");
         File.WriteAllText(locked, "retry without another install");
@@ -369,10 +373,6 @@ internal static class RuntimeRetentionChecks {
         Require(!File.Exists(decoy) && Directory.Exists(composed) && !Directory.Exists(decomposed) && !File.Exists(readOnly),
             "Distinct Unicode names, decoy sidecars or obsolete read-only files survived.");
 
-        // Case-sensitive NTFS directories contain distinct identities for these names.
-        using (var command = Process.Start(new ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{releases}\" enable") { UseShellExecute = false, CreateNoWindow = true })!) {
-            command.WaitForExit(); Require(command.ExitCode == 0, "Could not enable case-sensitive NTFS fixture.");
-        }
         var upper = Folder(releases, "Case"); var lower = Folder(releases, "case");
         RuntimeSelection.Write(Path.Combine(history, "case.json"), new { phase = "recovery-required", target = upper });
         Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
@@ -405,7 +405,7 @@ internal static class RuntimeRetentionChecks {
         using (var boundary = WindowsRetentionTree.Pin(state))
         using (var stageRoot = boundary.CreateDirectory(".runtime-staging"))
         using (var transfer = stageRoot.CreateDirectory("download.partial", publishable: true))
-        using (var releaseRoot = boundary.ChildDirectory("releases")) {
+        using (var releaseRoot = boundary.ChildDirectory("releases", share: 7)) {
             transfer.WriteText("payload", "download bytes");
             transfer.Publish(releaseRoot!, "published");
             Require(File.ReadAllText(Path.Combine(releases, "published", "payload")) == "download bytes", "Handle-relative staging publication failed.");
