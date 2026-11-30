@@ -281,6 +281,9 @@ internal static class RuntimeRetentionChecks {
 
     internal static void CheckReviewRegressions(string root) {
         var state = Folder(root, "state");
+        using (var command = Process.Start(new ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{state}\" enable") { UseShellExecute = false, CreateNoWindow = true })!) {
+            command.WaitForExit(); Require(command.ExitCode == 0, "Could not enable case-sensitive state fixture.");
+        }
         var releases = Folder(state, "releases");
         // Case-sensitive NTFS directories contain distinct identities for these names.
         using (var command = Process.Start(new ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{releases}\" enable") { UseShellExecute = false, CreateNoWindow = true })!) {
@@ -348,6 +351,11 @@ internal static class RuntimeRetentionChecks {
         var recovery = Path.Combine(history, "recovery.json");
         RuntimeSelection.Write(recovery, new { phase = "recovery-required", backup = first });
         var decoy = active + ".native.json"; File.WriteAllText(decoy, "not a snapshot sidecar");
+        var distinctRoot = Folder(state, "Releases");
+        var outsideReference = Folder(distinctRoot, "inside");
+        File.WriteAllText(Path.Combine(outsideReference, "sentinel"), "outside literal releases root");
+        Folder(releases, "inside");
+        RuntimeSelection.Write(Path.Combine(history, "root-case.json"), new { phase = "recovery-required", target = outsideReference });
         var composed = Folder(releases, "é");
         var decomposed = Folder(releases, "e\u0301");
         RuntimeSelection.Write(Path.Combine(history, "unicode.json"), new { phase = "recovery-required", target = composed });
@@ -370,6 +378,8 @@ internal static class RuntimeRetentionChecks {
         Require(mutationChecked, "No handle-relative enumeration was exercised.");
         Require(File.ReadAllText(Path.Combine(first, "switchboard.db")) == "database" &&
             RuntimeSelection.TrySnapshot(state, snapshot, out _), "Chained recovery alias or resolved native sidecar was lost.");
+        Require(!Directory.Exists(Path.Combine(releases, "inside")) && File.ReadAllText(Path.Combine(outsideReference, "sentinel")) == "outside literal releases root",
+            "Case-distinct roots were conflated or the literal sweep boundary was crossed.");
         Require(!File.Exists(decoy) && Directory.Exists(composed) && !Directory.Exists(decomposed) && !File.Exists(readOnly),
             "Distinct Unicode names, decoy sidecars or obsolete read-only files survived.");
 

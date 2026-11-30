@@ -7,8 +7,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Switchboard;
 
-// Enumeration and child opens are relative to the actual directory object. No
-// cleanup descendants deny write/delete sharing while walking. Publication parents
+// Enumeration and child opens are relative to the actual directory object.
+// Cleanup descendants deny write/delete sharing while walking. Publication parents
 // permit writes, but are always addressed by their checked handles.
 internal sealed class WindowsRetentionTree : IDisposable {
     private readonly SafeFileHandle handle;

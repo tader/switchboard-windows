@@ -98,8 +98,15 @@ internal static class RuntimeRetention {
         foreach (var root in new[] { releases, backups }.OfType<WindowsRetentionTree>()) {
             var protectedIds = new HashSet<WindowsRetentionTree.Identity>();
             foreach (var path in paths) {
-                var prefix = Path.TrimEndingDirectorySeparator(root.Path) + Path.DirectorySeparatorChar;
+                var prefix = Path.TrimEndingDirectorySeparator(LexicalPath(root.Path)) + Path.DirectorySeparatorChar;
                 if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                // A case-folded prefix is only a cheap candidate filter. In a
+                // case-sensitive state directory, Releases and releases can be
+                // different roots; only the actual parent identity establishes membership.
+                try {
+                    using var referenceRoot = WindowsRetentionTree.Pin(path[..(prefix.Length - 1)]);
+                    if (referenceRoot.Id != root.Id) continue;
+                } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { continue; }
                 var name = path[prefix.Length..].Split(Path.DirectorySeparatorChar)[0];
                 if (root.ChildIdentity(name) is { } id) protectedIds.Add(id);
                 // Only native snapshots get adjacent sidecars. Resolve aliases first;
@@ -121,7 +128,7 @@ internal static class RuntimeRetention {
     // direct entries survive in a case-sensitive or Unicode-distinct NTFS tree.
     private static string[] AliasPaths(IEnumerable<string> references) {
         var visited = new HashSet<string>(StringComparer.Ordinal);
-        var pending = new Queue<string>(references.Select(Path.GetFullPath));
+        var pending = new Queue<string>(references.Select(LexicalPath));
         while (pending.TryDequeue(out var path)) {
             if (!visited.Add(path)) continue;
             if (visited.Count > 4096) throw new IOException("Recovery alias graph is too large.");
@@ -135,7 +142,7 @@ internal static class RuntimeRetention {
                 if ((attributes & FileAttributes.ReparsePoint) == 0) continue;
                 FileSystemInfo info = (attributes & FileAttributes.Directory) != 0 ? new DirectoryInfo(prefix) : new FileInfo(prefix);
                 var target = info.ResolveLinkTarget(false)?.FullName ?? throw new IOException("Unresolved recovery alias.");
-                pending.Enqueue(Path.Combine(new[] { target }.Concat(parts[(i + 1)..]).ToArray()));
+                pending.Enqueue(LexicalPath(Path.Combine(new[] { target }.Concat(parts[(i + 1)..]).ToArray())));
                 pending.Enqueue(prefix);
                 break;
             }
@@ -143,6 +150,12 @@ internal static class RuntimeRetention {
             visited.Add(WindowsRetentionTree.Resolve(path));
         }
         return visited.ToArray();
+    }
+
+    private static string LexicalPath(string path) {
+        var full = Path.GetFullPath(path);
+        if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + full[8..];
+        return full.StartsWith(@"\\?\", StringComparison.Ordinal) ? full[4..] : full;
     }
 
     internal static bool Terminal(JsonElement journal) =>
