@@ -151,8 +151,125 @@ internal static class RuntimeRetentionChecks {
         Require(!Directory.Exists(secondApiBackup) && !Directory.Exists(native) && !Directory.Exists(old) &&
             !Directory.EnumerateDirectories(releases, ".settings-retired-*").Any(path => path != fakeTombstone),
             "Cleanup failed to retry the Windows sharing violation.");
-        Require(new[] { ambiguousGuid, ambiguousLegacy, fakeTombstone, unresolved, nativeBackup, secondApi, final }.All(Directory.Exists),
-            "Cleanup removed an ambiguous entry or an unresolved reference.");
+        Require(new[] { ambiguousGuid, ambiguousLegacy, fakeTombstone }.All(path => !Directory.Exists(path)),
+            "Receiptless backups or unknown retired entries survived.");
+        Require(new[] { unresolved, nativeBackup, secondApi, final }.All(Directory.Exists),
+            "Cleanup removed a retained runtime or unresolved recovery reference.");
+    }
+
+    private sealed class InterruptedSweep : Exception {}
+
+    private static void Junction(string path, string target) {
+        using var command = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{path}\" \"{target}\"") {
+            UseShellExecute = false, CreateNoWindow = true
+        })!;
+        command.WaitForExit();
+        Require(command.ExitCode == 0, "Could not create junction fixture.");
+    }
+
+    internal static void CheckDirectoryBoundary(string root) {
+        var state = Folder(root, "state");
+        var previous = Prepared(state, 'a');
+        var active = Prepared(state, 'b');
+        var settings = Fixture(root, previous);
+        var releases = Path.Combine(state, "releases");
+        var backups = Folder(state, "backups");
+        var outside = Folder(root, "outside");
+        var sentinel = Path.Combine(outside, "sentinel");
+        File.WriteAllText(sentinel, "external bytes");
+        var sibling = Folder(state, "sibling");
+        File.WriteAllText(Path.Combine(sibling, "sentinel"), "state sibling");
+        var staging = Folder(state, ".runtime-staging");
+        File.WriteAllText(Path.Combine(staging, "in-flight.partial"), "concurrent download");
+        RuntimeSelection.Rollback rollback = null!;
+        Leased(settings, () => {
+            rollback = RuntimeSelection.PrepareRollback(settings);
+            RuntimeSelection.Stage(settings, active, rollback, null);
+            RuntimeSelection.Confirm(settings, active);
+        });
+        void Sweep() => Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+        var loose = Path.Combine(backups, ".unknown");
+        File.WriteAllText(loose, "receiptless bytes");
+        var manual = Folder(backups, "manual-copy");
+        RuntimeInstaller.Copy(rollback.Backup!, manual);
+        var abandoned = Folder(releases, "abandoned.partial");
+        File.WriteAllText(Path.Combine(abandoned, "payload"), "stale transfer");
+        Junction(Path.Combine(abandoned, "nested"), outside);
+        Junction(Path.Combine(releases, "external-link"), outside);
+        var missing = Folder(root, "missing");
+        Junction(Path.Combine(backups, "dangling"), missing);
+        Directory.Delete(missing);
+        var replacement = Folder(releases, "replacement");
+        WindowsRetentionTree.BeforeOpen = path => {
+            if (path != replacement) return;
+            Directory.Delete(path);
+            Junction(path, outside);
+        };
+        try { Sweep(); } finally { WindowsRetentionTree.BeforeOpen = null; }
+        Require(Directory.GetFileSystemEntries(releases).Select(Path.GetFileName).Order().SequenceEqual(
+            new[] { Path.GetFileName(previous), Path.GetFileName(active) }.Order()), "Unexpected release survivors.");
+        Require(Directory.GetFileSystemEntries(backups).Select(Path.GetFileName).Order().SequenceEqual(
+            new[] { Path.GetFileName(rollback.Backup!), Path.GetFileName(rollback.Backup!) + ".native.json" }.Order()),
+            "Unexpected backup survivors or retained snapshot sidecar missing.");
+        Require(File.ReadAllText(sentinel) == "external bytes" && File.Exists(Path.Combine(sibling, "sentinel")) &&
+            File.Exists(Path.Combine(staging, "in-flight.partial")), "Sweep crossed its storage boundary.");
+        Restore(settings, previous, root);
+
+        // Stop inside one payload. A new recovery record must protect its remaining
+        // bytes when the next process recomputes the protected set.
+        var interrupted = Folder(backups, "interrupted");
+        File.WriteAllText(Path.Combine(interrupted, "first"), "first");
+        File.WriteAllText(Path.Combine(interrupted, "remaining"), "remaining");
+        WindowsRetentionTree.Removed = path => {
+            if (Path.GetDirectoryName(path) == interrupted) throw new InterruptedSweep();
+        };
+        try { Sweep(); throw new Exception("Sweep did not interrupt."); }
+        catch (InterruptedSweep) {}
+        finally { WindowsRetentionTree.Removed = null; }
+        var remaining = Directory.GetFiles(interrupted).Single();
+        var recovery = Path.Combine(Folder(state, "history"), "recovery.json");
+        RuntimeSelection.Write(recovery, new { phase = "recovery-required", backup = interrupted });
+        using (var restarted = new Manager(settings, _ => {})) {}
+        Require(File.Exists(remaining), "Retry ignored a newly published recovery reference.");
+        File.Delete(recovery);
+        using (var restarted = new Manager(settings, _ => {})) {}
+        Sweep();
+        Require(!Directory.Exists(interrupted), "Interrupted sweep did not finish on retry.");
+
+        var recoveryTarget = Folder(releases, "recovery-target");
+        File.WriteAllText(Path.Combine(recoveryTarget, "payload"), "recovery");
+        var alias = Path.Combine(backups, "recovery-alias");
+        Junction(alias, recoveryTarget);
+        RuntimeSelection.Write(recovery, new { phase = "recovery-required", target = Path.Combine(alias, "payload") });
+        Sweep();
+        Require(File.ReadAllText(Path.Combine(alias, "payload")) == "recovery" && Directory.Exists(recoveryTarget),
+            "Recovery alias or its resolved target was removed.");
+        File.Delete(recovery);
+        Sweep();
+        Require(!Directory.Exists(alias) && !Directory.Exists(recoveryTarget), "Resolved recovery entries remained after release.");
+        var deferred = Path.Combine(releases, "defer-unreadable-state");
+        File.WriteAllText(deferred, "preserve");
+        File.WriteAllText(recovery, "invalid JSON");
+        Sweep();
+        Require(File.Exists(deferred), "Unreadable recovery metadata allowed cleanup.");
+        File.Delete(recovery);
+        Sweep();
+        Require(!File.Exists(deferred), "Cleanup did not resume after metadata repair.");
+
+        // Linked roots are skipped. Pinning also prevents a concurrent rename of
+        // an actual root while enumeration/removal is in progress.
+        var moved = backups + "-offline";
+        Directory.Move(backups, moved);
+        Junction(backups, outside);
+        try { Sweep(); Require(File.ReadAllText(sentinel) == "external bytes", "Linked root was followed."); }
+        finally { Directory.Delete(backups); Directory.Move(moved, backups); }
+        using (var pinned = WindowsRetentionTree.Pin(state)) {
+            using var pinnedRoot = pinned.ChildDirectory("releases");
+            try { Directory.Move(releases, releases + "-replaced"); throw new Exception("Pinned root was renamed."); }
+            catch (IOException) {}
+        }
+        Sweep();
+        Restore(settings, previous, root);
     }
 
     internal static void CheckRestart(string root) {
@@ -393,12 +510,11 @@ internal static class RuntimeRetentionChecks {
             Require(Restore(settings, confirmed, root) == snapshot && !Directory.Exists(failed) &&
                 !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not publish the last working rollback pair under its lease. " + diagnostics);
             if (nested != null) {
-                Require(Directory.Exists(nested) && File.Exists(Path.Combine(target!, "sentinel")) &&
-                    File.ReadAllText(Path.Combine(state, "runtime-cleanup.log")).Contains("reparse points"),
-                    "Cleanup did not preserve and log the obsolete snapshot with a nested junction.");
+                Require(!Directory.Exists(nested) && File.ReadAllText(Path.Combine(target!, "sentinel")) == "outside",
+                    "Cleanup traversed a nested junction or left its obsolete payload.");
                 Require(!File.Exists(owner) && !Directory.Exists(retired),
                     "Cleanup did not remove the ownership sidecar for an already removed payload.");
-                Directory.Delete(nested);
+
             }
         }
     }

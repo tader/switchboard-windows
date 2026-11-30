@@ -267,6 +267,12 @@ internal static class RuntimeSelection {
             });
             if (Field(selection, "previous") != null || Field(selection, "backup") != null)
                 Write(pointer, new { release = runtime });
+            // Persist only the confirmed generation, never recursive deletion targets.
+            // Restart retries revalidate this generation against current controller records.
+            try { RuntimeRetention.Schedule(settings.StatePath, runtime, rollback); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
+                RuntimeRetention.Report(settings.StatePath, error);
+            }
             File.Delete(Path.Combine(settings.StatePath, Journal));
             RuntimeRetention.Prune(settings.StatePath, runtime, rollback);
         } else {

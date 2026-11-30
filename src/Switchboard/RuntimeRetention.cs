@@ -1,144 +1,105 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Switchboard;
 
+// Call only after confirmed startup, with the controller lease held. No persisted
+// deletion paths: every retry computes eligibility from the current records.
 internal static class RuntimeRetention {
-    private const string RetiredPrefix = ".settings-retired-";
-    private record Retirement(string Kind, string Name, DateTime Created);
-    private const string Revision = "[a-f0-9]{40}";
-    private const string LegacyBackup = "[a-f0-9]{32}";
-    private const string GuidName = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
-    private static readonly Regex ReleaseName = new($@"\A({Revision})(?:-{GuidName})?\z");
-    private static readonly Regex BackupName = new($@"\A(?:{GuidName}|{LegacyBackup})\z");
+    internal const string RetryFile = "windows-retention.json";
+    private record Retry(int Version, string Active, RuntimeSelection.Rollback Rollback);
+
+    internal static void Schedule(string state, string active, RuntimeSelection.Rollback rollback) =>
+        RuntimeSelection.Write(Path.Combine(state, RetryFile), new Retry(1, active, rollback));
+
+    internal static void Resume(string state) {
+        try {
+            var metadata = ReadMetadata(Path.Combine(state, RetryFile));
+            if (metadata.ValueKind == JsonValueKind.Undefined) return;
+            if (metadata.Deserialize<Retry>() is not { Version: 1, Active: not null, Rollback: not null } retry)
+                throw new IOException("Unsupported Windows retention retry record.");
+            Prune(state, retry.Active, retry.Rollback);
+        } catch (Exception error) when (IsCleanupError(error)) { Report(state, error); }
+    }
 
     internal static void Prune(string state, string active, RuntimeSelection.Rollback rollback) {
         try {
+            using var boundary = WindowsRetentionTree.Pin(state);
+            var pointer = ReadMetadata(Path.Combine(state, "current.json"));
+            var success = ReadMetadata(Path.Combine(state, "last-success.json"));
+            if (RuntimeSelection.Field(pointer, "release") is not { } selected ||
+                !Maintenance.Same(selected, active) || RuntimeSelection.Field(success, "release") is not { } confirmed ||
+                !Maintenance.Same(confirmed, active)) throw new IOException("Cleanup selection is not confirmed.");
+            if (ReadMetadata(Path.Combine(state, RuntimeSelection.Journal)).ValueKind != JsonValueKind.Undefined ||
+                ReadMetadata(Path.Combine(state, "runtime-retention.json")).ValueKind != JsonValueKind.Undefined)
+                throw new IOException("Cleanup deferred for a pending native transaction.");
+            if (RuntimeSelection.Field(success, "previous") != rollback.Previous ||
+                RuntimeSelection.Field(success, "backup") != rollback.Backup)
+                throw new IOException("Cleanup rollback record conflicts with confirmed state.");
+            if (rollback.Previous != null || rollback.Backup != null) {
+                if (rollback.Previous == null || rollback.Backup == null ||
+                    !HasKind(Path.Combine(rollback.Previous, "runtime.json"), 0) ||
+                    !RuntimeSelection.TrySnapshot(state, rollback.Backup, out var files) ||
+                    !Maintenance.Matches(rollback.Backup, files))
+                    throw new IOException("Cleanup requires a verified rollback pair.");
+            }
             var retained = new[] { active, rollback.Previous, rollback.Backup }.OfType<string>()
                 .Concat(rollback.Retain).ToList();
-            var core = RuntimeSelection.Read(Path.Combine(state, "journal.json"));
+            retained.AddRange(RuntimeSelection.References(pointer));
+            var core = ReadMetadata(Path.Combine(state, "journal.json"));
             if (!Terminal(core) || RuntimeSelection.Field(core, "phase") != "succeeded")
                 retained.AddRange(RuntimeSelection.References(core));
-            retained.AddRange(RuntimeSelection.References(RuntimeSelection.Read(Path.Combine(state, "current.json"))));
-
-            var legacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var history = Path.Combine(state, "history");
-            if (HasKind(history, FileAttributes.Directory)) {
-                foreach (var file in Directory.GetFiles(history, "*.json")) {
-                    var record = RuntimeSelection.Read(file);
+            using (var history = boundary.ChildDirectory("history", optional: true)) {
+                if (history != null) foreach (var file in Directory.GetFiles(history.Path, "*.json")) {
+                    var record = ReadMetadata(file);
                     if (!Terminal(record)) retained.AddRange(RuntimeSelection.References(record));
-                    else if (record.TryGetProperty("job", out var job) && RuntimeSelection.Field(job, "id") is { } id &&
-                        Regex.IsMatch(id, $@"\A{LegacyBackup}\z") && Path.GetFileName(file) == id + ".json" &&
-                        RuntimeSelection.Field(record, "backup") is { } backup &&
-                        Maintenance.Same(backup, Path.Combine(state, "backups", id))) {
-                        legacy.Add(id);
-                    }
                 }
             }
+            // Snapshot metadata is adjacent to the payload; unresolved native snapshots
+            // require their sidecars too, even when only the payload is referenced.
+            retained.AddRange(retained.Select(path => path + ".native.json").ToArray());
             var protectedPaths = retained.SelectMany(ProtectedPaths).ToArray();
-            PruneDirectory(state, "releases", ReleaseName, protectedPaths, IsPreparedRelease);
-            PruneDirectory(state, "backups", BackupName, protectedPaths, (path, match) => {
-                if (match.Length == 36) {
-                    if (!RuntimeSelection.TrySnapshot(state, path, out var files)) return false;
-                    RejectSnapshotReparsePoints(path);
-                    return Maintenance.Matches(path, files);
-                }
-                if (!legacy.Contains(match.Value)) return false;
-                var control = RuntimeSelection.Read(Path.Combine(path, "update-control.json"));
-                if (control.ValueKind != JsonValueKind.Object || !control.TryGetProperty("job", out var job) ||
-                    !Matches(job, "id", match.Value)) return false;
-                RejectSnapshotReparsePoints(path);
-                return true;
-            });
-        } catch (Exception error) when (IsCleanupError(error)) {
-            Report(state, error);
-        }
+            foreach (var kind in new[] { "releases", "backups" }) {
+                try {
+                    using var root = boundary.ChildDirectory(kind, optional: true);
+                    if (root == null) continue;
+                    foreach (var path in Directory.GetFileSystemEntries(root.Path)) {
+                        try {
+                            if (!IsRetained(path, protectedPaths)) root.Remove(Path.GetFileName(path));
+                        } catch (Exception error) when (IsCleanupError(error)) { Report(state, error); }
+                    }
+                } catch (Exception error) when (IsCleanupError(error)) { Report(state, error); }
+            }
+        } catch (Exception error) when (IsCleanupError(error)) { Report(state, error); }
+    }
+
+    private static JsonElement ReadMetadata(string path) {
+        try {
+            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new IOException("Cleanup metadata is linked or has an unexpected type.");
+        } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return default; }
+        return RuntimeSelection.Read(path);
     }
 
     internal static bool Terminal(JsonElement journal) =>
         RuntimeSelection.Field(journal, "phase") is "succeeded" or "rolled-back" or "failed" or "cancelled";
 
     private static IEnumerable<string> ProtectedPaths(string path) {
-        yield return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        yield return Path.TrimEndingDirectorySeparator(Settings.Canonical(path));
+        yield return Normalize(path);
+        // Resolve every existing component, so an in-root alias and its containing
+        // target child are both protected. Broken or unreadable aliases defer cleanup.
+        yield return Normalize(WindowsRetentionTree.Resolve(path));
     }
+
+    private static string Normalize(string path) =>
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)).Normalize(NormalizationForm.FormC);
 
     private static bool IsRetained(string path, string[] retained) =>
-        ProtectedPaths(path).Any(candidate => retained.Any(keep =>
+        new[] { Normalize(path) }.Any(candidate => retained.Any(keep =>
             keep.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
             keep.StartsWith(candidate + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)));
-
-    private static void PruneDirectory(string state, string kind, Regex pattern, string[] retained, Func<string, Match, bool> owns) {
-        var root = Path.Combine(state, kind);
-        if (!HasKind(root, FileAttributes.Directory)) return;
-        foreach (var path in Directory.GetDirectories(root)) {
-            try {
-                if (!HasKind(path, FileAttributes.Directory) || IsRetained(path, retained)) continue;
-                var leaf = Path.GetFileName(path);
-                if (leaf.StartsWith(RetiredPrefix, StringComparison.Ordinal) &&
-                    Guid.TryParseExact(leaf[RetiredPrefix.Length..], "N", out _)) {
-                    RemoveRetired(path, root, kind, pattern, retained);
-                    continue;
-                }
-                var match = pattern.Match(leaf);
-                if (!match.Success || !owns(path, match)) continue;
-
-                // Keep the proof beside the payload so partial deletion cannot erase it.
-                var retired = Path.Combine(root, RetiredPrefix + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(retired);
-                RuntimeSelection.Write(Path.Combine(retired, "retired.json"), new Retirement(kind, leaf, Directory.GetCreationTimeUtc(path)));
-                Directory.Move(path, Path.Combine(retired, "payload"));
-                RemoveRetired(retired, root, kind, pattern, retained);
-            } catch (Exception error) when (IsCleanupError(error)) {
-                Report(state, error);
-            }
-        }
-    }
-
-    private static void RemoveRetired(string directory, string root, string kind, Regex pattern, string[] retained) {
-        var marker = Path.Combine(directory, "retired.json");
-        var metadata = RuntimeSelection.Read(marker);
-        if (metadata.ValueKind == JsonValueKind.Undefined || metadata.Deserialize<Retirement>() is not { } retired ||
-            retired.Kind != kind || retired.Name == null || !pattern.IsMatch(retired.Name) ||
-            Directory.GetFileSystemEntries(directory).Any(path => Path.GetFileName(path) is not ("payload" or "retired.json")) ||
-            IsRetained(Path.Combine(root, retired.Name), retained)) return;
-        var payload = Path.Combine(directory, "payload");
-        if (Path.Exists(payload)) {
-            if (!HasKind(payload, FileAttributes.Directory) || Directory.GetCreationTimeUtc(payload) != retired.Created) return;
-            if (kind == "backups") RejectSnapshotReparsePoints(payload);
-            Directory.Delete(payload, recursive: true);
-        }
-        if (kind == "backups" && retired.Name.Length == 36 && !Path.Exists(Path.Combine(root, retired.Name))) {
-            RuntimeSelection.RemoveSnapshotSidecar(root, retired.Name, retired.Created);
-        }
-        Directory.Delete(directory, recursive: true);
-    }
-
-    private static void RejectSnapshotReparsePoints(string directory) {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(directory)) {
-            var attributes = File.GetAttributes(entry);
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Obsolete snapshot contains reparse points and was preserved.");
-            if ((attributes & FileAttributes.Directory) != 0)
-                RejectSnapshotReparsePoints(entry);
-        }
-    }
-
-    private static bool IsPreparedRelease(string path, Match name) {
-        var manifest = Path.Combine(path, "runtime.json");
-        if (!HasKind(Path.Combine(path, ".prepared"), 0) || !HasKind(manifest, 0)) return false;
-        using var document = JsonDocument.Parse(File.ReadAllText(manifest));
-        var value = document.RootElement;
-        return value.ValueKind == JsonValueKind.Object
-            && Matches(value, "origin", "tader/switchboard")
-            && Matches(value, "platform", "win32")
-            && Matches(value, "revision", name.Groups[1].Value);
-    }
-
-    private static bool Matches(JsonElement value, string property, string expected) =>
-        value.TryGetProperty(property, out var entry) && entry.ValueKind == JsonValueKind.String && entry.GetString() == expected;
 
     internal static bool HasKind(string path, FileAttributes kind) {
         try {

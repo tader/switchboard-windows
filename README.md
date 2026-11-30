@@ -37,3 +37,24 @@ See [release setup](development/releases/README.md) for signing prerequisites. A
 In **Settings → General**, below Updates, optionally save a GitHub personal access token before or after setup. The token is masked while entering and stored for your Windows user in Credential Manager. Choose public repositories only with no additional permissions; see [GitHub token setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens). Use **Save Token** to replace it or **Remove Token** to return to anonymous requests.
 
 The app uses it for server release listings and revision verification. An updated server runtime also uses it only after a rate-limit response during plugin installation, including catalog browsing and dependencies. It is not used for plugin updates, plugin update checks, server updates or a GitHub connection. Token changes affect new desktop requests immediately; stop and start the local server to apply changes there. Older server runtimes ignore the installation token.
+
+The configured updater state's `backups` and `releases` folders are disposable
+storage. After confirmed Settings startup, under the controller lease, Windows
+retains the active runtime, the verified previous runtime and snapshot (including
+its adjacent native metadata), and unresolved recovery references. Every other
+entry, including receiptless directories, loose files and old partial downloads,
+is eligible for removal. Downloads stage in the sibling `.runtime-staging`
+folder until publication under the lease. Cleanup failures are logged in
+`runtime-cleanup.log` without changing the successful update outcome; a versioned
+`windows-retention.json` record retries at manager restart or the next confirmed
+Settings update using current recovery records.
+
+The Windows sweep pins each directory ancestor with handles that deny rename
+and deletion, opens children with `FILE_FLAG_OPEN_REPARSE_POINT`, and deletes
+through the opened handle. Linked roots are skipped; child junctions and other
+reparse points are removed as objects without visiting their targets. No saved
+deletion plan can authorize a later replacement: each retry rereads confirmation,
+rollback and recovery records before opening the current entries. The native
+finalizer runs after the serving supervisor releases its controller lease. Its
+initial runtime is the confirmed active runtime and remains protected; a changed
+controller selection prevents confirmation.

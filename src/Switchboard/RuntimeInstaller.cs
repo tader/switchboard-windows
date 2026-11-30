@@ -46,7 +46,7 @@ public static class RuntimeInstaller {
         if (manifest.GetProperty("origin").GetString() != "tader/switchboard" || manifest.GetProperty("platform").GetString() != "win32" || manifest.GetProperty("arch").GetString() != Arch || manifest.GetProperty("version").GetString() != tag.TrimStart('v') || manifest.GetProperty("protocol").GetInt32() != 1 || manifest.GetProperty("archive").GetString() != archiveName || !System.Text.RegularExpressions.Regex.IsMatch(revision, "^[a-f0-9]{40}$")) throw new Exception("Incompatible runtime metadata.");
         var commit = JsonDocument.Parse(await GithubApi.Get("https://api.github.com/repos/tader/switchboard/commits/" + Uri.EscapeDataString(tag), cancellation)).RootElement;
         if (commit.GetProperty("sha").GetString() != revision) throw new Exception("Release revision does not match its runtime.");
-        var stage = Path.Combine(settings.StatePath, "releases", Guid.NewGuid() + ".partial"); Settings.PrivateFolder(stage);
+        var stage = Path.Combine(settings.StatePath, ".runtime-staging", Guid.NewGuid() + ".partial"); Settings.PrivateFolder(stage);
         try {
             var archive = Path.Combine(stage, "download.tar.gz");
             using (var response = await client.GetAsync(prefix + archiveName, HttpCompletionOption.ResponseHeadersRead,cancellation)) {
@@ -76,6 +76,11 @@ public static class RuntimeInstaller {
             if(package.GetProperty("managedUpgradeProtocol").GetInt32()!=1 || package.GetProperty("version").GetString()!=manifest.GetProperty("version").GetString() || info.GetProperty("version").GetString()!=manifest.GetProperty("version").GetString())throw new Exception("Incompatible runtime build metadata.");
             if(info.GetProperty("revision").GetString()!=revision || info.GetProperty("platform").GetString()!="win32" || info.GetProperty("arch").GetString()!=Arch || !File.Exists(Path.Combine(stage,"bin","node.exe"))) throw new Exception("Runtime identity mismatch.");
             using var controller=Lease(Path.Combine(settings.StatePath,"controller-lease.db"));
+            using var boundary = WindowsRetentionTree.Pin(settings.StatePath);
+            Settings.PrivateFolder(Path.Combine(settings.StatePath, "releases"));
+            Settings.PrivateFolder(Path.Combine(settings.StatePath, "backups"));
+            using var releaseRoot = boundary.ChildDirectory("releases");
+            using var backupRoot = boundary.ChildDirectory("backups");
             RuntimeSelection.EnsureData(settings);
             using var server=Lease(Path.Combine(settings.DataPath,".server-lease.db"));
             if(File.Exists(Path.Combine(settings.DataPath,".server-lock"))) throw new Exception("A server lock remains. Preserve the folders and resolve the previous instance before installing.");

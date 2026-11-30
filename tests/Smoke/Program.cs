@@ -126,6 +126,16 @@ class Program {
         Require(!item.Available && tray.CurrentIcon==normal && tray.Tooltip=="Switchboard: Not running","Tray badge did not clear");
     }
     [STAThread] static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--retention") {
+            var fixture = Path.Combine(Path.GetTempPath(), "switchboard-retention-" + Guid.NewGuid());
+            try {
+                RuntimeRetentionChecks.CheckDirectoryBoundary(Path.Combine(fixture, "boundary"));
+                RuntimeRetentionChecks.CheckPruning(Path.Combine(fixture, "pruning"));
+                RuntimeRetentionChecks.CheckRestart(Path.Combine(fixture, "restart"));
+                Console.WriteLine("PASS: directory retention, junction boundaries, replacement, recovery, rollback, interruption and locked-file retry.");
+                return 0;
+            } finally { if (Directory.Exists(fixture)) Directory.Delete(fixture, true); }
+        }
         if (args.Length == 4 && args[0] == "--repair") {
             using var repairDeadline = new System.Threading.Timer(_ => Environment.FailFast("Repair rehearsal deadline exceeded"), null, TimeSpan.FromMinutes(12), Timeout.InfiniteTimeSpan);
             RepairChecks.Run(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]), Path.GetFullPath(args[3]), Wait, Descendants);
@@ -290,6 +300,7 @@ class Program {
             if(args.Length>1) {
                 RelocationChecks.Run(Path.Combine(root,"RelocationRecovery"),Path.GetFullPath(args[1]));
                 PreviewChecks.Run(Path.Combine(root,"PreviewLifecycle"),Path.GetFullPath(args[1]));
+                RuntimeRetentionChecks.CheckDirectoryBoundary(Path.Combine(root, "RuntimeDirectoryBoundary"));
                 RuntimeRetentionChecks.CheckPruning(Path.Combine(root, "RuntimeRetention"));
                 RuntimeRetentionChecks.CheckRestart(Path.Combine(root, "RuntimeRetentionRestart"));
                 RuntimeRetentionChecks.CheckFailedLaunch(Path.Combine(root, "RuntimeRetentionLaunch"), Path.GetFullPath(args[1]), Wait);
