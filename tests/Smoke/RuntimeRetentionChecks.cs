@@ -201,7 +201,7 @@ internal static class RuntimeRetentionChecks {
             "Restart did not replay the real journal while preserving the confirmation boundary.");
     }
 
-    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait, bool exitBeforeRestart = false) {
+    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait, bool exitBeforeRestart = false, bool competingController = false) {
         var state = Folder(root, "state");
         var earlier = Prepared(state, 'a');
         var confirmed = Prepared(state, 'b', api: true);
@@ -214,7 +214,7 @@ internal static class RuntimeRetentionChecks {
         string? target = null;
         string? retired = null;
         string? owner = null;
-        if (!exitBeforeRestart) {
+        if (!exitBeforeRestart && !competingController) {
             Leased(settings, () => {
                 var obsolete = RuntimeSelection.PrepareRollback(settings).Backup!;
                 var profile = Path.Combine(obsolete, "browser-profile");
@@ -267,7 +267,7 @@ internal static class RuntimeRetentionChecks {
                 });
                 """.Replace("FAIL", fail ? "true" : "false"));
         }
-        Supervisor(failed, true);
+        Supervisor(failed, !competingController);
         Supervisor(candidate, false);
         void Install(Manager manager, string runtime) {
             manager.RuntimeInstallation = (value, _, _) => {
@@ -283,6 +283,50 @@ internal static class RuntimeRetentionChecks {
                 await Task.Delay(100);
             }
         }));
+        if (competingController) {
+            string? winner = null;
+            string? winnerSuccess = null;
+            var interrupted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            RuntimeSelection.ConfirmationStamp? staleStamp = null;
+            using (var manager = new Manager(settings, _ => {})) {
+                manager.BeforeRuntimeRestart = () =>
+                    Leased(settings, () => staleStamp = RuntimeSelection.CaptureConfirmation(settings, failed));
+                manager.ServingRuntimeAcknowledged = process => {
+                    try {
+                        process.Kill(entireProcessTree: true);
+                        Require(process.WaitForExit(10000), "The interrupted supervisor did not exit.");
+                        winner = Prepared(state, 'e', api: true);
+                        Leased(settings, () => ApiUpgrade(settings, confirmed, winner, '2'));
+                        winnerSuccess = File.ReadAllText(Success(settings));
+                        interrupted.SetResult();
+                    } catch (Exception error) { interrupted.SetException(error); }
+                };
+                Install(manager, failed);
+                wait(interrupted.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+                Until(() => !manager.Running);
+                wait(manager.Stop());
+            }
+            Require(File.ReadAllLines(Path.Combine(state, "starts.log")).Length == 2,
+                "The contender fixture did not interrupt the serving acknowledgement.");
+            var journal = Path.Combine(state, RuntimeSelection.Journal);
+            var intent = File.ReadAllText(journal);
+            Require(staleStamp != null, "The fixture did not capture the pre-takeover confirmation state.");
+            try {
+                Leased(settings, () => RuntimeSelection.Confirm(settings, failed, staleStamp));
+                throw new Exception("Finalization accepted stale updater metadata after taking the lease.");
+            } catch (IOException error) when (error.Message.Contains("Updater state changed")) {}
+            using (var restarted = new Manager(settings, _ => {})) {
+                Require(restarted.Error?.Contains("conflicts") == true, "Restart accepted a superseded pending selection.");
+                wait(restarted.Start());
+                Require(restarted.Error?.Contains("conflicts") == true, "Startup retry overwrote the competing selection.");
+                Install(restarted, candidate);
+                Require(restarted.Error?.Contains("conflicts") == true, "Install retry overwrote the competing selection.");
+            }
+            Require(PreviewLifecycle.SelectedRuntime(settings) == winner && File.ReadAllText(Success(settings)) == winnerSuccess &&
+                File.ReadAllText(journal) == intent && Directory.Exists(winner), "A stale manager changed the winning controller's records.");
+            Restore(settings, confirmed, root);
+            return;
+        }
         string snapshot;
         using (var manager = new Manager(settings, _ => {})) {
             var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -305,8 +349,11 @@ internal static class RuntimeRetentionChecks {
             Install(restarted, candidate);
             Until(() => restarted.ServerStarted || restarted.Error != null);
             Require(restarted.ServerStarted, restarted.Error ?? "Replacement did not start.");
+            Require(File.ReadAllText(Success(settings)) == prior && File.Exists(Path.Combine(state, RuntimeSelection.Journal)),
+                "An older supervisor's readiness acknowledgement published or pruned without an owned lease.");
+            wait(restarted.Stop());
             Require(Restore(settings, confirmed, root) == snapshot && !Directory.Exists(failed) &&
-                !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not retain the last working rollback pair.");
+                !File.Exists(Path.Combine(state, RuntimeSelection.Journal)), "The replacement did not publish the last working rollback pair under its lease.");
             if (nested != null) {
                 Require(Directory.Exists(nested) && File.Exists(Path.Combine(target!, "sentinel")) &&
                     File.ReadAllText(Path.Combine(state, "runtime-cleanup.log")).Contains("reparse points"),
@@ -315,7 +362,6 @@ internal static class RuntimeRetentionChecks {
                     "Cleanup did not remove the ownership sidecar for an already removed payload.");
                 Directory.Delete(nested);
             }
-            wait(restarted.Stop());
         }
     }
 }

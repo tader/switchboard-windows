@@ -7,6 +7,7 @@ namespace Switchboard;
 internal static class RuntimeSelection {
     internal const string Journal = "runtime-install.json";
     private const string LastSuccess = "last-success.json";
+    internal record ConfirmationStamp(string Intent, string Selection, string? Success, string? CoreJournal);
     internal record Pending(Settings Settings, Rollback? Rollback, string? Source);
     internal record Rollback(string? Previous, string? Backup, string[] Retain);
     private record Snapshot(string Kind, string Name, DateTime Created, Dictionary<string, string> Files);
@@ -189,7 +190,23 @@ internal static class RuntimeSelection {
         return selected;
     }
 
-    internal static Pending ValidateConfirmation(Settings settings, string runtime) {
+    private static ConfirmationStamp ReadConfirmationStamp(string state) {
+        string? ReadText(string name) {
+            var metadata = Read(Path.Combine(state, name));
+            return metadata.ValueKind == JsonValueKind.Undefined ? null : metadata.GetRawText();
+        }
+        return new ConfirmationStamp(
+            ReadText(Journal) ?? throw new IOException("The runtime installation journal is unavailable."),
+            ReadText("current.json") ?? throw new IOException("The runtime selection is unavailable."),
+            ReadText(LastSuccess), ReadText("journal.json"));
+    }
+
+    internal static ConfirmationStamp CaptureConfirmation(Settings settings, string runtime) {
+        ValidateConfirmation(settings, runtime);
+        return ReadConfirmationStamp(settings.StatePath);
+    }
+
+    private static Pending ValidateConfirmation(Settings settings, string runtime) {
         var pending = ReadPending(settings) ?? throw new IOException("The runtime installation journal disappeared before confirmation.");
         ValidatePending(settings, pending);
         var core = Read(Path.Combine(settings.StatePath, "journal.json"));
@@ -201,7 +218,9 @@ internal static class RuntimeSelection {
         return pending;
     }
 
-    internal static void Confirm(Settings settings, string runtime) {
+    internal static void Confirm(Settings settings, string runtime, ConfirmationStamp? expected = null) {
+        if (expected != null && expected != ReadConfirmationStamp(settings.StatePath))
+            throw new IOException("Updater state changed while the runtime was serving. The pending rollback state was preserved.");
         var pending = ValidateConfirmation(settings, runtime);
         if (pending.Rollback is { } rollback) {
             var pointer = Path.Combine(settings.StatePath, "current.json");

@@ -151,7 +151,7 @@ internal static class RuntimeRetention {
     private static bool IsCleanupError(Exception error) =>
         error is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException or InvalidOperationException;
 
-    private static void Report(string state, Exception error) {
+    internal static void Report(string state, Exception error) {
         var message = $"Runtime cleanup: {error.Message}";
         Trace.TraceWarning(message);
         try {

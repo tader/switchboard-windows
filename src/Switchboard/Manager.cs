@@ -39,6 +39,7 @@ public sealed class Manager : IDisposable {
     public CancellationTokenSource? Installation { get; private set; }
     internal Func<Settings, Action<string>, CancellationToken, Task<string>>? RuntimeInstallation { get; set; }
     internal Action? BeforeRuntimeRestart { get; set; }
+    internal Action<Process>? ServingRuntimeAcknowledged { get; set; }
     private Process? child;
     private Task? reader;
     private readonly SemaphoreSlim commands = new(1);
@@ -134,7 +135,8 @@ public sealed class Manager : IDisposable {
     }
     private async Task Read(Process process, object startRequest, string runtime, bool needsConfirmation) {
         var awaitingLease = false;
-        var restartedForConfirmation = false;
+        RuntimeSelection.ConfirmationStamp? restartStamp = null;
+        RuntimeSelection.ConfirmationStamp? servingStamp = null;
         try { while (await process.StandardOutput.ReadLineAsync() is { } line) {
             if (line.Length > 1024 * 1024) throw new Exception("Invalid manager response.");
             var before=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState);
@@ -142,7 +144,7 @@ public sealed class Manager : IDisposable {
             switch (m.GetProperty("event").GetString()) {
                 case "started":
                     if (disposed || stopping || Status=="Stopping…" || process.HasExited) break;
-                    if (needsConfirmation && !restartedForConfirmation) {
+                    if (needsConfirmation && restartStamp == null) {
                         if (awaitingLease) break;
                         // Older supervisors acknowledge bootstrap while holding the lease.
                         // Check the rollback snapshot under both leases before the serving start.
@@ -151,17 +153,11 @@ public sealed class Manager : IDisposable {
                         break;
                     }
                     if (needsConfirmation) {
-                        try {
-                            // The serving supervisor owns the controller lease. Publish before
-                            // requesting status, which enables API updates in this supervisor.
-                            RuntimeSelection.Confirm(Settings, runtime);
-                        } catch (Exception error) {
-                            Error = error.Message;
-                            Status = "Stopping…";
-                            await Send(new { action = "quit" });
-                            break;
-                        }
+                        // This acknowledgement proves readiness, but the supervisor still owns
+                        // the lease. Legacy supervisors finalize only after a clean stop.
+                        servingStamp = restartStamp;
                         needsConfirmation = false;
+                        ServingRuntimeAcknowledged?.Invoke(process);
                     }
                     Status = "Running on this PC";
                     NeedsAccountSetup = m.TryGetProperty("setupUrl", out var setup) && setup.ValueKind == JsonValueKind.String;
@@ -180,6 +176,7 @@ public sealed class Manager : IDisposable {
                     } else ClearAccountStatus();
                     break;
                 case "server-failed":
+                    servingStamp = null;
                     ClearAccountStatus();
                     Status = "Not running";
                     Error = "The server stopped repeatedly. Check the logs before starting it again.";
@@ -188,7 +185,8 @@ public sealed class Manager : IDisposable {
                     if (awaitingLease && !stopping) {
                         awaitingLease = false;
                         try {
-                            await Task.Run(() => ValidateStoppedSelection(runtime));
+                            restartStamp = await Task.Run(() => WithRuntimeLeases(Settings,
+                                () => RuntimeSelection.CaptureConfirmation(Settings, runtime)));
                             BeforeRuntimeRestart?.Invoke();
                         } catch (Exception error) {
                             Error = error.Message;
@@ -197,9 +195,20 @@ public sealed class Manager : IDisposable {
                             break;
                         }
                         if (stopping || disposed) break;
-                        restartedForConfirmation = true;
                         await Send(startRequest);
                     } else {
+                        if (stopping && servingStamp is { } confirmedStartup) {
+                            servingStamp = null;
+                            var settings = Settings;
+                            try {
+                                await Task.Run(() => WithRuntimeLeases(settings, () => {
+                                    RuntimeSelection.Confirm(settings, runtime, confirmedStartup);
+                                    return true;
+                                }));
+                            } catch (Exception error) {
+                                RuntimeRetention.Report(settings.StatePath, error);
+                            }
+                        }
                         ClearAccountStatus();
                         Status = "Not running";
                     }
@@ -218,11 +227,11 @@ public sealed class Manager : IDisposable {
         } } catch { Error = "The local manager disconnected. Stop and inspect the recovery journal."; }
         finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
     }
-    private void ValidateStoppedSelection(string runtime) {
-        using var controller = RuntimeInstaller.Lease(Path.Combine(Settings.StatePath, "controller-lease.db"));
-        RuntimeSelection.EnsureData(Settings);
-        using var server = RuntimeInstaller.Lease(Path.Combine(Settings.DataPath, ".server-lease.db"));
-        RuntimeSelection.ValidateConfirmation(Settings, runtime);
+    private static T WithRuntimeLeases<T>(Settings settings, Func<T> action) {
+        using var controller = RuntimeInstaller.Lease(Path.Combine(settings.StatePath, "controller-lease.db"));
+        RuntimeSelection.EnsureData(settings);
+        using var server = RuntimeInstaller.Lease(Path.Combine(settings.DataPath, ".server-lease.db"));
+        return action();
     }
 
     private async Task Send(object message) {
