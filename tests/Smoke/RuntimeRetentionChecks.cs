@@ -216,6 +216,24 @@ internal static class RuntimeRetentionChecks {
         Require(PreviewLifecycle.SelectedRuntime(settings) == candidate && recovered.Error == null && recovered.Settings.RuntimePath == candidate &&
             File.ReadAllText(journal) == original && !File.Exists(Success(settings)),
             "Restart did not replay the real journal while preserving the confirmation boundary.");
+
+        Leased(settings, () => {
+            var pending = RuntimeSelection.ReadPending(settings)!;
+            // Model publication completing immediately before an interruption leaves the journal behind.
+            RuntimeSelection.Write(Success(settings), new {
+                release = candidate, previous, backup = rollback.Backup,
+                settingsIntentId = pending.Baseline!.IntentId.ToString("D")
+            });
+            try {
+                RuntimeSelection.PrepareRollback(settings);
+                throw new Exception("Replacement accepted an already-published pending intent.");
+            } catch (IOException error) when (error.Message.Contains("committed runtime")) {}
+            var stamp = RuntimeSelection.CaptureConfirmation(settings, candidate);
+            RuntimeSelection.Confirm(settings, candidate, stamp);
+        });
+        Require(!File.Exists(journal) && Restore(settings, previous, root) == rollback.Backup,
+            "Recovery did not finish its own previously published confirmation.");
+
     }
 
     internal static void CheckFailedLaunch(string root, string core, Action<Task> wait, bool exitBeforeRestart = false, bool competingController = false, bool reselectSource = false) {
