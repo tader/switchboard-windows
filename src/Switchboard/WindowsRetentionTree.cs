@@ -8,7 +8,8 @@ using Microsoft.Win32.SafeHandles;
 namespace Switchboard;
 
 // Enumeration and child opens are relative to the actual directory object. No
-// write/delete sharing: a checked directory cannot become a reparse point in place.
+// cleanup descendants deny write/delete sharing while walking. Publication parents
+// permit writes, but are always addressed by their checked handles.
 internal sealed class WindowsRetentionTree : IDisposable {
     private readonly SafeFileHandle handle;
     private readonly List<WindowsRetentionTree> ancestors = new();
@@ -31,15 +32,17 @@ internal sealed class WindowsRetentionTree : IDisposable {
         } catch { handle.Dispose(); throw; }
     }
 
-    internal static WindowsRetentionTree Pin(string path, bool create = false) {
+    internal static WindowsRetentionTree Pin(string path, bool create = false, bool freeze = false) {
         var full = System.IO.Path.GetFullPath(path);
         var chain = new List<WindowsRetentionTree>();
         try {
             var drive = System.IO.Path.GetPathRoot(full)!;
             var first = new WindowsRetentionTree(drive, OpenAbsolute(drive, 0x100081, false));
             first.RequireDirectory(); chain.Add(first);
-            foreach (var part in full[drive.Length..].Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
-                chain.Add(create ? chain[^1].CreateDirectory(part) : chain[^1].ChildDirectory(part)!);
+            var parts = full[drive.Length..].Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < parts.Length; i++)
+                chain.Add(create ? chain[^1].CreateDirectory(parts[i], share: 7) :
+                    chain[^1].ChildDirectory(parts[i], share: freeze ? (i == parts.Length - 1 ? 5u : 1u) : 7u)!);
             var result = chain[^1];
             result.ancestors.AddRange(chain.Take(chain.Count - 1));
             return result;
@@ -57,19 +60,19 @@ internal sealed class WindowsRetentionTree : IDisposable {
         return System.IO.Path.Combine(Path, name);
     }
 
-    private WindowsRetentionTree Child(string name, uint access = 0x100081, uint disposition = 1, uint options = 0) =>
-        new(ChildPath(name), OpenRelative(name, access, disposition, options));
+    private WindowsRetentionTree Child(string name, uint access = 0x100081, uint disposition = 1, uint options = 0, uint share = 1) =>
+        new(ChildPath(name), OpenRelative(name, access, disposition, options, share));
 
-    internal WindowsRetentionTree? ChildDirectory(string name, bool optional = false) {
+    internal WindowsRetentionTree? ChildDirectory(string name, bool optional = false, uint share = 3) {
         WindowsRetentionTree? child = null;
-        try { child = Child(name); child.RequireDirectory(); return child; }
+        try { child = Child(name, share: share); child.RequireDirectory(); return child; }
         catch (FileNotFoundException) when (optional) { child?.Dispose(); return null; }
         catch (DirectoryNotFoundException) when (optional) { child?.Dispose(); return null; }
         catch { child?.Dispose(); throw; }
     }
 
-    internal WindowsRetentionTree CreateDirectory(string name, bool publishable = false) {
-        var child = Child(name, publishable ? 0x110081u : 0x100081u, 3, 1);
+    internal WindowsRetentionTree CreateDirectory(string name, bool publishable = false, uint share = 3) {
+        var child = Child(name, publishable ? 0x110081u : 0x100081u, 3, 1, publishable ? 1u : share);
         try { child.RequireDirectory(); return child; } catch { child.Dispose(); throw; }
     }
 
@@ -176,7 +179,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
         }
     }
 
-    private SafeFileHandle OpenRelative(string name, uint access, uint disposition, uint options) {
+    private SafeFileHandle OpenRelative(string name, uint access, uint disposition, uint options, uint share = 1) {
         ChildPath(name);
         var chars = Marshal.StringToHGlobalUni(name);
         var unicode = new UnicodeString { Length = checked((ushort)(name.Length * 2)), MaximumLength = checked((ushort)(name.Length * 2)), Buffer = chars };
@@ -185,7 +188,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
             Marshal.StructureToPtr(unicode, stringPointer, false);
             var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), RootDirectory = handle.DangerousGetHandle(), ObjectName = stringPointer };
             // No OBJ_CASE_INSENSITIVE: the directory's real NTFS name rules apply.
-            var status = NtCreateFile(out var raw, access, ref attributes, out _, IntPtr.Zero, 0, 1, disposition,
+            var status = NtCreateFile(out var raw, access, ref attributes, out _, IntPtr.Zero, 0, share, disposition,
                 options | 0x00204020, IntPtr.Zero, 0);
             if (status < 0) { if (raw != IntPtr.Zero && raw != new IntPtr(-1)) new SafeFileHandle(raw, true).Dispose(); Check(status, ChildPath(name)); }
             return new SafeFileHandle(raw, true);
@@ -210,7 +213,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
 
     private static SafeFileHandle OpenAbsolute(string path, uint access, bool follow) {
         var literal = path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
-        var file = CreateFileW(literal, access, follow ? 7u : 1u, IntPtr.Zero, 3, 0x02000000u | (follow ? 0u : 0x00200000u), IntPtr.Zero);
+        var file = CreateFileW(literal, access, 7, IntPtr.Zero, 3, 0x02000000u | (follow ? 0u : 0x00200000u), IntPtr.Zero);
         if (!file.IsInvalid) return file;
         var error = Error(path); file.Dispose(); throw error;
     }

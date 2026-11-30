@@ -84,8 +84,8 @@ public static class RuntimeInstaller {
             using var boundary = WindowsRetentionTree.Pin(settings.StatePath);
             Settings.PrivateFolder(Path.Combine(settings.StatePath, "releases"));
             Settings.PrivateFolder(Path.Combine(settings.StatePath, "backups"));
-            using var releaseRoot = boundary.ChildDirectory("releases");
-            using var backupRoot = boundary.ChildDirectory("backups");
+            using var releaseRoot = boundary.ChildDirectory("releases", share: 7);
+            using var backupRoot = boundary.ChildDirectory("backups", share: 7);
             RuntimeSelection.EnsureData(settings);
             using var server=Lease(Path.Combine(settings.DataPath,".server-lease.db"));
             if(File.Exists(Path.Combine(settings.DataPath,".server-lock"))) throw new Exception("A server lock remains. Preserve the folders and resolve the previous instance before installing.");
@@ -97,6 +97,8 @@ public static class RuntimeInstaller {
                 if(state.TryGetProperty("job",out var job)&&job.ValueKind==JsonValueKind.Object&&job.TryGetProperty("state",out var phase)&&phase.GetString() is not ("succeeded" or "rolled-back" or "failed" or "cancelled"))throw new Exception("Cancel or recover the existing server update before installing another runtime.");
             }
             var rollback = RuntimeSelection.PrepareRollback(settings);
+            using var rehearsalBoundary = WindowsRetentionTree.Pin(stage, freeze: true);
+            if (rehearsalBoundary.Id != transfer.Id) throw new IOException("Staging path changed during download.");
             var rehearsal = Path.Combine(settings.StatePath, "rehearsal-" + Guid.NewGuid());
             try {
                 Copy(settings.DataPath, rehearsal);
@@ -111,6 +113,7 @@ public static class RuntimeInstaller {
             cancellation.ThrowIfCancellationRequested();
             transfer.WriteText("runtime.json",manifest.GetRawText()); transfer.WriteText(".prepared","");
             var nameOnDisk = revision+"-"+Guid.NewGuid();
+            rehearsalBoundary.Dispose();
             transfer.Publish(releaseRoot!, nameOnDisk);
             var final=transfer.Path;
             RuntimeSelection.Stage(settings, final, rollback, saveSettings);

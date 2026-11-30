@@ -24,7 +24,7 @@ internal static class RuntimeRetention {
             throw new IOException("Cleanup deferred during an active controller update.");
         var retained = new List<string>();
         if (RuntimeSelection.Field(core, "phase") != "succeeded") retained.AddRange(RuntimeSelection.References(core));
-        using var history = boundary.ChildDirectory("history", optional: true);
+        using var history = boundary.ChildDirectory("history", optional: true, share: 1);
         if (history != null) foreach (var name in history.Names().Where(name => name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))) {
             var record = history.ReadJson(name);
             if (!Terminal(record)) retained.AddRange(RuntimeSelection.References(record));
@@ -72,8 +72,8 @@ internal static class RuntimeRetention {
         if (metadata.ValueKind == JsonValueKind.Undefined) return;
         if (metadata.Deserialize<Retry>() is not { Version: 2, Active: not null, Rollback: not null } retry)
             throw new IOException("Unsupported Windows retention retry record.");
-        using var releases = boundary.ChildDirectory("releases", optional: true);
-        using var backups = boundary.ChildDirectory("backups", optional: true);
+        using var releases = boundary.ChildDirectory("releases", optional: true, share: 1);
+        using var backups = boundary.ChildDirectory("backups", optional: true, share: 1);
         CheckRoots(retry, boundary, releases, backups);
         if (boundary.ReadJson(RuntimeSelection.Journal).ValueKind != JsonValueKind.Undefined)
             throw new IOException("Cleanup deferred for an unconfirmed native installation.");
