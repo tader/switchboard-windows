@@ -11,14 +11,26 @@ internal static class RuntimeRetention {
     private record Retry(int Version, string Intent, string Active, RuntimeSelection.Rollback Rollback,
         WindowsRetentionTree.Identity State, WindowsRetentionTree.Identity? Releases, WindowsRetentionTree.Identity? Backups);
 
-    internal static void ValidateRecovery(string state) {
+    internal static void ValidateRecovery(string state, IEnumerable<string>? additional = null) {
         using var boundary = WindowsRetentionTree.Pin(state);
-        var paths = AliasPaths(Recovery(boundary));
+        var paths = AliasPaths(Recovery(boundary).Concat(additional ?? []));
         using var backups = boundary.ChildDirectory("backups", optional: true);
         if (backups != null) foreach (var path in paths) {
             if (Member(backups, path) is { } name)
-                _ = RuntimeSelection.TrySnapshot(state, Path.Combine(backups.Path, name), out _);
+                _ = RequiredSnapshot(state, backups, name);
         }
+    }
+
+    // A receiptless non-native backup may have no sidecar. An existing sidecar
+    // on a referenced GUID snapshot is required state, even when readable but
+    // inconsistent with the payload's identity, creation time or inventory.
+    private static bool RequiredSnapshot(string state, WindowsRetentionTree backups, string name) {
+        if (!Guid.TryParseExact(name, "D", out _)) return false;
+        if (backups.ReadJson(name + ".native.json").ValueKind == JsonValueKind.Undefined) return false;
+        var path = Path.Combine(backups.Path, name);
+        if (!RuntimeSelection.TrySnapshot(state, path, out var files) || !Maintenance.Matches(path, files))
+            throw new IOException("Required native snapshot metadata is inconsistent; recovery was preserved.");
+        return true;
     }
 
     private static List<string> Recovery(WindowsRetentionTree boundary) {
@@ -41,7 +53,7 @@ internal static class RuntimeRetention {
         using var boundary = WindowsRetentionTree.Pin(state);
         using var releases = boundary.ChildDirectory("releases", optional: true);
         using var backups = boundary.ChildDirectory("backups", optional: true);
-        ValidateRecovery(state); // Includes alias resolution and required native sidecars, before publication.
+        ValidateRecovery(state, rollback.Retain.Concat(new[] { rollback.Backup }.OfType<string>()));
         var previous = boundary.ReadJson(RetryFile);
         if (previous.ValueKind != JsonValueKind.Undefined && previous.Deserialize<Retry>() is { Version: 2 } existing && existing.Intent == intent) {
             CheckRoots(existing, boundary, releases, backups);
@@ -73,7 +85,7 @@ internal static class RuntimeRetention {
 
     private static void Run(string state) {
         using var boundary = WindowsRetentionTree.Pin(state);
-        var metadata = boundary.ReadJson(RetryFile);
+        var metadata = boundary.ReadJson(RetryFile, out var intentIdentity);
         if (metadata.ValueKind == JsonValueKind.Undefined) return;
         if (metadata.Deserialize<Retry>() is not { Version: 2, Active: not null, Rollback: not null } retry)
             throw new IOException("Unsupported Windows retention retry record.");
@@ -88,6 +100,11 @@ internal static class RuntimeRetention {
         if (RuntimeSelection.Field(pointer, "release") != retry.Active || RuntimeSelection.Field(success, "release") != retry.Active ||
             RuntimeSelection.Field(success, "previous") != retry.Rollback.Previous || RuntimeSelection.Field(success, "backup") != retry.Rollback.Backup)
             throw new IOException("Retention generation conflicts with confirmed controller state.");
+        // Keep the selected directory available and fixed throughout both sweeps.
+        // Missing/moved runtimes or missing/unreadable manifests retain the intent.
+        using var active = WindowsRetentionTree.Pin(retry.Active, freeze: true);
+        if (active.ReadJson("runtime.json").ValueKind != JsonValueKind.Object)
+            throw new IOException("The active runtime is unavailable; retention remains pending.");
         var rollback = retry.Rollback;
         if (rollback.Previous != null || rollback.Backup != null) {
             if (rollback.Previous == null || rollback.Backup == null ||
@@ -99,24 +116,27 @@ internal static class RuntimeRetention {
         retained.AddRange(rollback.Retain);
         retained.AddRange(RuntimeSelection.References(pointer));
         var paths = AliasPaths(retained);
-        var complete = true;
+        var plans = new List<(WindowsRetentionTree Root, List<WindowsRetentionTree.Entry> Protected)>();
+        // Resolve and verify every required sidecar before deleting from either root.
         foreach (var root in new[] { releases, backups }.OfType<WindowsRetentionTree>()) {
-            var protectedIds = new HashSet<WindowsRetentionTree.Identity>();
+            var entries = new List<WindowsRetentionTree.Entry>();
             foreach (var path in paths) {
                 if (Member(root, path) is not { } name) continue;
-                if (root.ChildIdentity(name) is { } id) protectedIds.Add(id);
-                // Only native snapshots get adjacent sidecars. Resolve aliases first;
-                // a decoy release.native.json is ordinary disposable storage.
-                if (root == backups && RuntimeSelection.TrySnapshot(state, Path.Combine(root.Path, name), out _) &&
-                    root.ChildIdentity(name + ".native.json") is { } sidecar) protectedIds.Add(sidecar);
+                if (root.Protect(name) is { } entry) entries.Add(entry);
+                if (root == backups && RequiredSnapshot(state, root, name) && root.Protect(name + ".native.json") is { } sidecar)
+                    entries.Add(sidecar);
             }
+            plans.Add((root, entries));
+        }
+        var complete = true;
+        foreach (var (root, entries) in plans) {
             foreach (var name in root.Names()) {
                 try {
-                    if (root.ChildIdentity(name) is { } id && !protectedIds.Contains(id)) root.Remove(name, protectedIds);
+                    if (root.ChildIdentity(name) is { } id && !root.IsProtected(name, id, entries)) root.Remove(name, entries);
                 } catch (Exception error) when (IsCleanupError(error)) { complete = false; Report(state, error); }
             }
         }
-        if (complete) boundary.Remove(RetryFile);
+        if (complete && intentIdentity != null) boundary.RemoveFile(RetryFile, intentIdentity);
     }
 
     private static string? Member(WindowsRetentionTree root, string path) {

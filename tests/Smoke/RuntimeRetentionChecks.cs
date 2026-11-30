@@ -433,6 +433,136 @@ internal static class RuntimeRetentionChecks {
         Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
     }
 
+    private static void HardLink(string path, string target) {
+        using var command = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /H \"{path}\" \"{target}\"") { UseShellExecute = false, CreateNoWindow = true })!;
+        command.WaitForExit(); Require(command.ExitCode == 0, "Could not create the hard-link regression fixture.");
+    }
+
+    internal static void CheckFinalCleanupRegressions(string root) {
+        var state = Folder(root, "state");
+        var previous = Prepared(state, 'a');
+        var active = Prepared(state, 'b');
+        var settings = Fixture(root, previous);
+        RuntimeSelection.Write(Success(settings), new { release = previous });
+        var prior = File.ReadAllText(Success(settings));
+        RuntimeSelection.Rollback rollback = null!;
+        string unresolved = "";
+        Leased(settings, () => {
+            unresolved = RuntimeSelection.PrepareRollback(settings).Backup!;
+            rollback = RuntimeSelection.PrepareRollback(settings);
+            RuntimeSelection.Stage(settings, active, rollback, null);
+        });
+        var pending = Path.Combine(state, RuntimeSelection.Journal);
+        var pendingBytes = File.ReadAllText(pending);
+        var history = Folder(state, "history");
+        RuntimeSelection.Write(Path.Combine(history, "native-recovery.json"), new { phase = "recovery-required", backup = unresolved });
+        var sidecar = unresolved + ".native.json";
+        var validSidecar = File.ReadAllText(sidecar);
+        var inconsistent = System.Text.Json.Nodes.JsonNode.Parse(validSidecar)!.AsObject();
+        inconsistent["Created"] = "2000-01-01T00:00:00Z";
+        var inconsistentBytes = inconsistent.ToJsonString();
+        File.WriteAllText(sidecar, inconsistentBytes);
+        for (var attempt = 0; attempt < 2; attempt++) {
+            try { Leased(settings, () => RuntimeSelection.Confirm(settings, active)); throw new Exception("Inconsistent native sidecar allowed publication."); }
+            catch (IOException error) when (error.Message.Contains("inconsistent")) {}
+            Require(File.ReadAllText(Success(settings)) == prior && File.ReadAllText(pending) == pendingBytes && File.ReadAllText(sidecar) == inconsistentBytes,
+                "Publication retry changed required recovery state.");
+        }
+        File.WriteAllText(sidecar, validSidecar);
+        Leased(settings, () => RuntimeSelection.Confirm(settings, active));
+        var retry = Path.Combine(state, RuntimeRetention.RetryFile);
+        var releases = Path.Combine(state, "releases");
+        var backups = Path.Combine(state, "backups");
+        var locked = Path.Combine(backups, "locked-for-retry");
+        void PlanRetry() {
+            File.WriteAllText(locked, "locked");
+            using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+            Require(File.Exists(retry), "Fixture did not retain a retry intent.");
+        }
+        void Restart() { using var manager = new Manager(settings, _ => {}); }
+        var releaseSentinel = Path.Combine(releases, "must-wait");
+        var backupSentinel = Path.Combine(backups, "must-wait");
+        PlanRetry();
+        var retryBytes = File.ReadAllText(retry);
+        var successBytes = File.ReadAllText(Success(settings));
+        File.WriteAllText(releaseSentinel, "release bytes"); File.WriteAllText(backupSentinel, "backup bytes");
+        File.WriteAllText(sidecar, inconsistentBytes);
+        for (var attempt = 0; attempt < 2; attempt++) {
+            Restart();
+            Require(File.ReadAllText(sidecar) == inconsistentBytes && File.ReadAllText(Success(settings)) == successBytes && File.ReadAllText(retry) == retryBytes &&
+                File.ReadAllText(releaseSentinel) == "release bytes" && File.ReadAllText(backupSentinel) == "backup bytes",
+                "Restart swept a root or lost recovery state with an inconsistent native sidecar.");
+        }
+        File.WriteAllText(sidecar, validSidecar); Restart();
+        Require(!File.Exists(retry) && !File.Exists(locked), "Cleanup did not resume after recovery metadata repair.");
+        Console.WriteLine("PASS: readable inconsistent native metadata preserves prior success, pending install, sidecar and retry before either sweep.");
+
+        PlanRetry(); retryBytes = File.ReadAllText(retry);
+        File.WriteAllText(backupSentinel, "wait for active");
+        var movedActive = active + "-moved";
+        Directory.Move(active, movedActive);
+        Restart(); Restart();
+        Require(Directory.Exists(movedActive) && File.Exists(Path.Combine(movedActive, "runtime.json")) &&
+            File.Exists(backupSentinel) && File.ReadAllText(retry) == retryBytes,
+            "Missing active runtime allowed a sweep or intent retirement.");
+        Directory.Move(movedActive, active);
+        var manifest = Path.Combine(active, "runtime.json");
+        var savedManifest = Path.Combine(state, "saved-active-manifest.json");
+        File.Move(manifest, savedManifest);
+        Restart();
+        Require(File.Exists(backupSentinel) && File.ReadAllText(retry) == retryBytes, "Missing active manifest allowed cleanup.");
+        File.Move(savedManifest, manifest); Restart();
+        Require(!File.Exists(retry) && !File.Exists(backupSentinel), "Cleanup did not finish after active runtime restoration.");
+        Console.WriteLine("PASS: moved active runtime and missing manifest defer both roots and retain the original retry until restoration.");
+
+        // The completion hook substitutes a directory for the verified intent.
+        // State-root siblings and replacement contents are outside the sweep scope.
+        PlanRetry();
+        var savedIntent = Path.Combine(state, "saved-retention-intent.json");
+        var outsideSentinel = Path.Combine(state, "outside-sweep-sentinel"); File.WriteAllText(outsideSentinel, "outside");
+        var replaced = false;
+        WindowsRetentionTree.BeforeOpen = path => {
+            if (path != retry || replaced) return;
+            replaced = true;
+            File.Move(retry, savedIntent);
+            Directory.CreateDirectory(retry);
+            File.WriteAllText(Path.Combine(retry, "sentinel"), "replacement directory");
+        };
+        try { Restart(); } finally { WindowsRetentionTree.BeforeOpen = null; }
+        Require(replaced && File.ReadAllText(Path.Combine(retry, "sentinel")) == "replacement directory" && File.ReadAllText(outsideSentinel) == "outside",
+            "Intent retirement recursively removed a replacement or state sibling.");
+        Restart();
+        Require(File.Exists(Path.Combine(retry, "sentinel")), "Restart removed a substituted intent directory.");
+        Directory.Delete(retry, true); File.Move(savedIntent, retry);
+        // Also replace the regular file with identical bytes but a different identity.
+        replaced = false;
+        WindowsRetentionTree.BeforeOpen = path => {
+            if (path != retry || replaced) return;
+            replaced = true; File.Move(retry, savedIntent); File.WriteAllText(retry, File.ReadAllText(savedIntent));
+        };
+        try { Restart(); } finally { WindowsRetentionTree.BeforeOpen = null; }
+        Require(replaced && File.Exists(retry) && File.Exists(savedIntent), "Retirement removed an unverified replacement file.");
+        Restart();
+        Require(!File.Exists(retry) && File.ReadAllText(outsideSentinel) == "outside", "Verified non-recursive retirement did not complete.");
+        Console.WriteLine("PASS: intent retirement preserves substituted directories/files and state-root sentinels, then retires only the verified regular file.");
+
+        var retainedSidecar = rollback.Backup! + ".native.json";
+        var retainedBytes = File.ReadAllText(retainedSidecar);
+        var extra = Path.Combine(backups, "extra-sidecar-link");
+        var obsolete = Folder(backups, "obsolete-with-link");
+        var nested = Path.Combine(obsolete, "nested-extra-link");
+        HardLink(extra, retainedSidecar); HardLink(nested, retainedSidecar);
+        Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+        Require(!File.Exists(extra) && !Directory.Exists(obsolete) && File.ReadAllText(retainedSidecar) == retainedBytes &&
+            RuntimeSelection.TrySnapshot(state, rollback.Backup!, out var files) && Maintenance.Matches(rollback.Backup!, files) && !File.Exists(retry),
+            "Hard-link names survived or the retained native snapshot sidecar became invalid.");
+        Require(Directory.GetFileSystemEntries(backups).Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal).SetEquals(new[] {
+            Path.GetFileName(rollback.Backup!), Path.GetFileName(rollback.Backup!) + ".native.json", Path.GetFileName(unresolved), Path.GetFileName(unresolved) + ".native.json"
+        }), "Hard-link fixture backup survivors are not exact.");
+        Console.WriteLine("PASS: extra direct/nested hard-link names are reclaimed while the required sidecar entry remains valid.");
+    }
+
     internal static void CheckRollbackBoot(string root, string core, Action<Task> wait) {
         var state = Folder(root, "state");
         var data = Folder(root, "data");

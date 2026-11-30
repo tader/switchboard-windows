@@ -57,8 +57,12 @@ The versioned retry intent records the original state, release and backup root
 identities before the install journal is cleared. Replaced roots defer cleanup;
 successful cleanup retires the intent. Recovery history is validated before the
 replacement rollback record is published, and active updates defer replay.
-Protection uses NTFS identities rather than Unicode normalization or case folding,
-including intermediate recovery aliases and resolved native snapshot sidecars.
+Protection binds each required parent/name entry to its NTFS identity, using the
+directory's case rules. Extra hard-link names remain disposable. Intermediate
+recovery aliases and resolved native snapshot sidecars remain protected;
+inconsistent required sidecars defer publication and deletion. Restart revalidates
+the active runtime and manifest before either sweep. Intent retirement only
+removes the verified regular file, without recursive deletion in the state root.
 The native finalizer runs after the serving supervisor releases its controller
 lease; its initial runtime remains the confirmed active runtime. A changed
 controller selection prevents confirmation.

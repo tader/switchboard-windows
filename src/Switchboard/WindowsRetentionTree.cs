@@ -16,6 +16,15 @@ internal sealed class WindowsRetentionTree : IDisposable {
     internal string Path { get; private set; }
     internal FileAttributes Attributes { get; }
     internal record Identity(ulong Volume, string FileId);
+    internal record Entry(Identity Parent, string Name, Identity Object);
+    private StringComparer? entryComparer;
+    private StringComparer EntryComparer {
+        get {
+            if (entryComparer != null) return entryComparer;
+            Check(NtQueryInformationFile(handle, out _, out var flags, 4, 71), Path);
+            return entryComparer = (flags & 1) != 0 ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        }
+    }
     internal Identity Id { get; }
     internal static Action<string>? BeforeOpen;
     internal static Action<string>? Removed;
@@ -32,7 +41,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
         } catch { handle.Dispose(); throw; }
     }
 
-    internal static WindowsRetentionTree Pin(string path, bool create = false, bool freeze = false) {
+    internal static WindowsRetentionTree Pin(string path, bool create = false, bool freeze = false, bool allowFinalDeleteSharing = false) {
         var full = System.IO.Path.GetFullPath(path);
         var chain = new List<WindowsRetentionTree>();
         try {
@@ -42,7 +51,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
             var parts = full[drive.Length..].Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i < parts.Length; i++)
                 chain.Add(create ? chain[^1].CreateDirectory(parts[i], share: 3) :
-                    chain[^1].ChildDirectory(parts[i], share: freeze ? (i == parts.Length - 1 ? 5u : 1u) : 3u)!);
+                    chain[^1].ChildDirectory(parts[i], share: freeze ? (i == parts.Length - 1 && allowFinalDeleteSharing ? 5u : 1u) : 3u)!);
             var result = chain[^1];
             result.ancestors.AddRange(chain.Take(chain.Count - 1));
             return result;
@@ -106,21 +115,52 @@ internal sealed class WindowsRetentionTree : IDisposable {
         return names.ToArray();
     }
 
-    internal void Remove(string name, HashSet<Identity>? protectedIds = null) {
+    internal void Remove(string name, IReadOnlyCollection<Entry>? protectedEntries = null) {
         var path = ChildPath(name);
         BeforeOpen?.Invoke(path);
         using var child = Child(name, 0x110081);
-        if (protectedIds?.Contains(child.Id) == true) return;
+        if (IsProtected(name, child.Id, protectedEntries)) return;
         if ((child.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory)
-            foreach (var entry in child.Names()) child.Remove(entry, protectedIds);
-        // FileDispositionInfoEx: DELETE | IGNORE_READONLY_ATTRIBUTE, without POSIX
-        // bypasses. Sharing violations remain retryable, including mapped runtimes.
-        uint flags = 0x11;
-        if (!SetFileInformationByHandle(child.handle, 21, ref flags, 4)) throw Error(path);
+            foreach (var entry in child.Names()) child.Remove(entry, protectedEntries);
+        child.DeleteOpened();
         child.Dispose(); Removed?.Invoke(path);
     }
 
-    internal JsonElement ReadJson(string name) {
+    internal Entry? Protect(string name) => ChildIdentity(name) is { } id ? new Entry(Id, name, id) : null;
+
+    internal bool IsProtected(string name, Identity id, IReadOnlyCollection<Entry>? entries) {
+        var required = entries?.FirstOrDefault(entry => entry.Parent == Id && EntryComparer.Equals(entry.Name, name));
+        if (required == null) return false;
+        if (required.Object != id) throw new IOException("A required retention entry was replaced; cleanup remains pending.");
+        return true;
+    }
+
+    // A verified metadata file is never passed to the recursive payload walker.
+    internal void RemoveFile(string name, Identity expected) {
+        var path = ChildPath(name);
+        BeforeOpen?.Invoke(path);
+        WindowsRetentionTree child;
+        try { child = Child(name, 0x110081, options: 0x40); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return; }
+        using (child) {
+            if ((child.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || child.Id != expected)
+                throw new IOException("The verified metadata file was replaced; the replacement was preserved.");
+            child.DeleteOpened();
+        }
+        Removed?.Invoke(path);
+    }
+
+    private void DeleteOpened() {
+        // FileDispositionInfoEx: DELETE | IGNORE_READONLY_ATTRIBUTE, without POSIX
+        // bypasses. Sharing violations remain retryable, including mapped runtimes.
+        uint flags = 0x11;
+        if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) throw Error(Path);
+    }
+
+    internal JsonElement ReadJson(string name) => ReadJson(name, out _);
+
+    internal JsonElement ReadJson(string name, out Identity? identity) {
+        identity = null;
         WindowsRetentionTree? file = null;
         try { file = Child(name); }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return default; }
@@ -129,6 +169,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
             using var input = new FileStream(file.handle, FileAccess.Read);
             using var document = JsonDocument.Parse(input);
             if (document.RootElement.ValueKind != JsonValueKind.Object) throw new IOException("Invalid updater metadata.");
+            identity = file.Id;
             return document.RootElement.Clone();
         }
     }
@@ -168,14 +209,16 @@ internal sealed class WindowsRetentionTree : IDisposable {
 
     internal void Atomic(string name, string text) {
         var temporary = name + "." + Guid.NewGuid() + ".tmp";
+        Identity? temporaryId = null;
         try {
             using var file = Child(temporary, 0x110182, 2, 0x42);
+            temporaryId = file.Id;
             RandomAccess.Write(file.handle, Encoding.UTF8.GetBytes(text), 0);
             RandomAccess.FlushToDisk(file.handle);
             file.Publish(this, name, replace: true);
             RandomAccess.FlushToDisk(file.handle);
         } finally {
-            if (ChildIdentity(temporary) != null) Remove(temporary);
+            if (temporaryId != null) RemoveFile(temporary, temporaryId);
         }
     }
 
@@ -230,6 +273,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
     [StructLayout(LayoutKind.Sequential)] private struct IoStatus { public IntPtr Status; public nuint Information; }
     [DllImport("ntdll.dll")] private static extern int NtCreateFile(out IntPtr file, uint access, ref ObjectAttributes attributes, out IoStatus io, IntPtr allocation, uint fileAttributes, uint share, uint disposition, uint options, IntPtr ea, uint eaLength);
     [DllImport("ntdll.dll")] private static extern int NtQueryDirectoryFile(SafeFileHandle file, IntPtr ev, IntPtr apc, IntPtr context, out IoStatus io, IntPtr buffer, uint length, int kind, [MarshalAs(UnmanagedType.U1)] bool single, IntPtr pattern, [MarshalAs(UnmanagedType.U1)] bool restart);
+    [DllImport("ntdll.dll")] private static extern int NtQueryInformationFile(SafeFileHandle file, out IoStatus io, out uint flags, uint length, int kind);
     [DllImport("ntdll.dll")] private static extern int NtSetInformationFile(SafeFileHandle file, out IoStatus io, IntPtr buffer, uint length, int kind);
     [DllImport("ntdll.dll")] private static extern uint RtlNtStatusToDosError(int status);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);

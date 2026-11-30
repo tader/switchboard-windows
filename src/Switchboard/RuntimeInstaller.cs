@@ -97,7 +97,7 @@ public static class RuntimeInstaller {
                 if(state.TryGetProperty("job",out var job)&&job.ValueKind==JsonValueKind.Object&&job.TryGetProperty("state",out var phase)&&phase.GetString() is not ("succeeded" or "rolled-back" or "failed" or "cancelled"))throw new Exception("Cancel or recover the existing server update before installing another runtime.");
             }
             var rollback = RuntimeSelection.PrepareRollback(settings);
-            using var rehearsalBoundary = WindowsRetentionTree.Pin(stage, freeze: true);
+            using var rehearsalBoundary = WindowsRetentionTree.Pin(stage, freeze: true, allowFinalDeleteSharing: true);
             if (rehearsalBoundary.Id != transfer.Id) throw new IOException("Staging path changed during download.");
             var rehearsal = Path.Combine(settings.StatePath, "rehearsal-" + Guid.NewGuid());
             try {
