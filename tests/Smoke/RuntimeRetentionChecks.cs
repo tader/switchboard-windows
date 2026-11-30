@@ -506,14 +506,58 @@ internal static class RuntimeRetentionChecks {
         Require(Directory.Exists(movedActive) && File.Exists(Path.Combine(movedActive, "runtime.json")) &&
             File.Exists(backupSentinel) && File.ReadAllText(retry) == retryBytes,
             "Missing active runtime allowed a sweep or intent retirement.");
-        Directory.Move(movedActive, active);
+        var confirmedManifest = File.ReadAllText(Path.Combine(movedActive, "runtime.json"));
+        var differentManifest = JsonSerializer.Serialize(new { origin = "tader/switchboard", platform = "win32", revision = new string('e', 40) });
+        File.WriteAllText(releaseSentinel, "wait for confirmed active");
+        var replacedActive = Folder(releases, Path.GetFileName(active));
+        File.WriteAllText(Path.Combine(replacedActive, "runtime.json"), differentManifest);
+        File.WriteAllText(Path.Combine(replacedActive, "replacement-payload"), "different release");
+        void PreservesGeneration(string scenario) {
+            var releaseInventory = Maintenance.Inventory(releases);
+            var backupInventory = Maintenance.Inventory(backups);
+            for (var attempt = 0; attempt < 2; attempt++) {
+                Restart();
+                Require(Maintenance.Matches(releases, releaseInventory) && Maintenance.Matches(backups, backupInventory) &&
+                    File.ReadAllText(retry) == retryBytes && File.ReadAllText(Success(settings)) == successBytes,
+                    "Replay changed a root or the retry/success record during " + scenario);
+            }
+        }
+        var binding = RuntimeSelection.Read(retry);
+        Require(binding.GetProperty("Version").GetInt32() == 3 &&
+            binding.GetProperty("ActiveIdentity").GetProperty("FileId").GetString() != null &&
+            RuntimeSelection.Field(binding, "ActiveRevision") == new string('b', 40), "Retry omitted the confirmed directory/revision binding.");
+        PreservesGeneration("different-release substitution at the recorded active path");
+        Require(File.ReadAllText(Path.Combine(movedActive, "runtime.json")) == confirmedManifest &&
+            File.ReadAllText(Path.Combine(active, "runtime.json")) == differentManifest &&
+            File.ReadAllText(releaseSentinel) == "wait for confirmed active" && File.ReadAllText(backupSentinel) == "wait for active",
+            "Replay lost the confirmed release, replacement or root sentinels.");
+        // A copied directory with the original revision must still fail the identity
+        // check; a changed revision in the original directory must fail separately.
+        File.WriteAllText(Path.Combine(active, "runtime.json"), confirmedManifest);
+        PreservesGeneration("same-revision directory substitution");
+        Directory.Delete(active, true); Directory.Move(movedActive, active);
         var manifest = Path.Combine(active, "runtime.json");
+        File.WriteAllText(manifest, differentManifest);
+        PreservesGeneration("in-place manifest revision substitution");
+        File.WriteAllText(manifest, confirmedManifest);
+        var legacy = System.Text.Json.Nodes.JsonNode.Parse(retryBytes)!.AsObject();
+        legacy["Version"] = 2; legacy.Remove("ActiveIdentity"); legacy.Remove("ActiveRevision");
+        var legacyBytes = legacy.ToJsonString(); File.WriteAllText(retry, legacyBytes);
+        var beforeLegacyReleases = Maintenance.Inventory(releases);
+        var beforeLegacyBackups = Maintenance.Inventory(backups);
+        Restart();
+        Require(File.ReadAllText(retry) == legacyBytes && Maintenance.Matches(releases, beforeLegacyReleases) && Maintenance.Matches(backups, beforeLegacyBackups),
+            "Replay upgraded an unbound legacy retry using the current path occupant.");
+        File.WriteAllText(retry, retryBytes);
+
         var savedManifest = Path.Combine(state, "saved-active-manifest.json");
         File.Move(manifest, savedManifest);
         Restart();
         Require(File.Exists(backupSentinel) && File.ReadAllText(retry) == retryBytes, "Missing active manifest allowed cleanup.");
         File.Move(savedManifest, manifest); Restart();
-        Require(!File.Exists(retry) && !File.Exists(backupSentinel), "Cleanup did not finish after active runtime restoration.");
+        Require(!File.Exists(retry) && !File.Exists(backupSentinel) && !File.Exists(releaseSentinel) && !Directory.Exists(movedActive) &&
+            File.ReadAllText(manifest) == confirmedManifest, "Cleanup did not finish after confirmed active runtime restoration.");
+        Console.WriteLine("PASS: active directory identity and confirmed manifest revision reject substituted releases, preserve both roots/intent, and resume after restoration without another install.");
         Console.WriteLine("PASS: moved active runtime and missing manifest defer both roots and retain the original retry until restoration.");
 
         // The completion hook substitutes a directory for the verified intent.

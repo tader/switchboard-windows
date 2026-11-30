@@ -54,14 +54,16 @@ handles, with no-follow semantics and no write/delete sharing. Staging is pinned
 before its first write and published by handle under the controller lease.
 Linked roots are rejected; child junctions are removed without visiting targets.
 The versioned retry intent records the original state, release and backup root
-identities before the install journal is cleared. Replaced roots defer cleanup;
+identities and the confirmed active directory identity/manifest revision before
+the install journal is cleared. Replaced roots or active generations defer cleanup;
 successful cleanup retires the intent. Recovery history is validated before the
 replacement rollback record is published, and active updates defer replay.
 Protection binds each required parent/name entry to its NTFS identity, using the
 directory's case rules. Extra hard-link names remain disposable. Intermediate
 recovery aliases and resolved native snapshot sidecars remain protected;
 inconsistent required sidecars defer publication and deletion. Restart revalidates
-the active runtime and manifest before either sweep. Intent retirement only
+the active directory identity and confirmed manifest revision before either sweep;
+older retry records without that binding defer safely. Intent retirement only
 removes the verified regular file, without recursive deletion in the state root.
 The native finalizer runs after the serving supervisor releases its controller
 lease; its initial runtime remains the confirmed active runtime. A changed

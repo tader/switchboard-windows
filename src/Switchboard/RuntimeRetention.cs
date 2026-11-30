@@ -9,7 +9,8 @@ namespace Switchboard;
 internal static class RuntimeRetention {
     internal const string RetryFile = "windows-retention.json";
     private record Retry(int Version, string Intent, string Active, RuntimeSelection.Rollback Rollback,
-        WindowsRetentionTree.Identity State, WindowsRetentionTree.Identity? Releases, WindowsRetentionTree.Identity? Backups);
+        WindowsRetentionTree.Identity State, WindowsRetentionTree.Identity? Releases, WindowsRetentionTree.Identity? Backups,
+        WindowsRetentionTree.Identity ActiveIdentity, string ActiveRevision);
 
     internal static void ValidateRecovery(string state, IEnumerable<string>? additional = null) {
         using var boundary = WindowsRetentionTree.Pin(state);
@@ -54,17 +55,38 @@ internal static class RuntimeRetention {
         using var releases = boundary.ChildDirectory("releases", optional: true);
         using var backups = boundary.ChildDirectory("backups", optional: true);
         ValidateRecovery(state, rollback.Retain.Concat(new[] { rollback.Backup }.OfType<string>()));
+        // Capture the confirmed generation before publishing success. Keep the
+        // directory pinned against replacement while reading its manifest and
+        // atomically persisting this binding under the controller lease.
+        using var selected = WindowsRetentionTree.Pin(active);
+        var revision = Revision(selected);
         var previous = boundary.ReadJson(RetryFile);
-        if (previous.ValueKind != JsonValueKind.Undefined && previous.Deserialize<Retry>() is { Version: 2 } existing && existing.Intent == intent) {
+        if (previous.ValueKind != JsonValueKind.Undefined && previous.Deserialize<Retry>() is { } existing && existing.Intent == intent) {
+            if (existing.Version != 3 || existing.ActiveIdentity == null || existing.ActiveRevision == null)
+                throw new IOException("The existing retry has no confirmed active binding; preserve it for recovery.");
             CheckRoots(existing, boundary, releases, backups);
+            CheckActive(existing, selected, revision);
             return;
         }
-        RuntimeSelection.Write(Path.Combine(state, RetryFile), new Retry(2, intent, active, rollback, boundary.Id, releases?.Id, backups?.Id));
+        RuntimeSelection.Write(Path.Combine(state, RetryFile), new Retry(3, intent, active, rollback,
+            boundary.Id, releases?.Id, backups?.Id, selected.Id, revision));
     }
 
     private static void CheckRoots(Retry retry, WindowsRetentionTree boundary, WindowsRetentionTree? releases, WindowsRetentionTree? backups) {
         if (retry.State != boundary.Id || retry.Releases != releases?.Id || retry.Backups != backups?.Id)
             throw new IOException("Retention roots were replaced. Original retry intent was preserved.");
+    }
+
+    private static string Revision(WindowsRetentionTree active) {
+        var revision = RuntimeSelection.Field(active.ReadJson("runtime.json"), "revision");
+        if (revision is not { Length: 40 } || !revision.All(Uri.IsHexDigit))
+            throw new IOException("The active runtime has no valid manifest revision; retention remains pending.");
+        return revision.ToLowerInvariant();
+    }
+
+    private static void CheckActive(Retry retry, WindowsRetentionTree active, string revision) {
+        if (retry.ActiveIdentity != active.Id || retry.ActiveRevision != revision)
+            throw new IOException("The confirmed active runtime was replaced or its manifest revision changed; retention remains pending.");
     }
 
     internal static void Resume(string state) {
@@ -87,7 +109,7 @@ internal static class RuntimeRetention {
         using var boundary = WindowsRetentionTree.Pin(state);
         var metadata = boundary.ReadJson(RetryFile, out var intentIdentity);
         if (metadata.ValueKind == JsonValueKind.Undefined) return;
-        if (metadata.Deserialize<Retry>() is not { Version: 2, Active: not null, Rollback: not null } retry)
+        if (metadata.Deserialize<Retry>() is not { Version: 3, Active: not null, Rollback: not null, ActiveIdentity: not null, ActiveRevision: not null } retry)
             throw new IOException("Unsupported Windows retention retry record.");
         using var releases = boundary.ChildDirectory("releases", optional: true, share: 1);
         using var backups = boundary.ChildDirectory("backups", optional: true, share: 1);
@@ -103,8 +125,7 @@ internal static class RuntimeRetention {
         // Keep the selected directory available and fixed throughout both sweeps.
         // Missing/moved runtimes or missing/unreadable manifests retain the intent.
         using var active = WindowsRetentionTree.Pin(retry.Active, freeze: true);
-        if (active.ReadJson("runtime.json").ValueKind != JsonValueKind.Object)
-            throw new IOException("The active runtime is unavailable; retention remains pending.");
+        CheckActive(retry, active, Revision(active));
         var rollback = retry.Rollback;
         if (rollback.Previous != null || rollback.Backup != null) {
             if (rollback.Previous == null || rollback.Backup == null ||
