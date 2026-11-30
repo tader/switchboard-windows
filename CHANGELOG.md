@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.2](https://github.com/tader/switchboard-windows/compare/v0.4.1...v0.4.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* confirm Windows runtime before pruning rollback artifacts ([f4d6248](https://github.com/tader/switchboard-windows/commit/f4d6248efbacde76cd664646d7e70bfa9ca90522))
+* fence Windows install replay with a durable controller baseline ([30de5d5](https://github.com/tader/switchboard-windows/commit/30de5d504989e88e8c2efadafd2a9e9f7faa08c5))
+* finalize Windows rollback only under an owned controller lease ([044b884](https://github.com/tader/switchboard-windows/commit/044b884c87e3c2edd7df7f77a951c58d6223c7df))
+* preserve private data folder permissions during recovery ([f22b17b](https://github.com/tader/switchboard-windows/commit/f22b17be03ab793797cf4ca9d6c9b6fc95873733))
+* prune obsolete Windows runtime artifacts ([09a43cc](https://github.com/tader/switchboard-windows/commit/09a43cc2b2b8940450eb8e918e09e415508e9b1a))
+* release Windows updater retention and rollback ([#14](https://github.com/tader/switchboard-windows/issues/14)) ([94c61a9](https://github.com/tader/switchboard-windows/commit/94c61a9dff6e4a1eb96a712d3f3cd070ebc8d0f6))
+* retain Windows rollback through the serving startup ([6e67dd3](https://github.com/tader/switchboard-windows/commit/6e67dd3d9f4c9ff015ffff5a0444bee14564dc46))
+* wait for the legacy supervisor to release its lease ([ff3f4f1](https://github.com/tader/switchboard-windows/commit/ff3f4f1299be889863d9a8f8525c5c2ce6ff801c))
+
 ## [0.4.1](https://github.com/tader/switchboard-windows/compare/v0.4.0...v0.4.1) (2026-11-27)
 
 
