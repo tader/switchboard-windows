@@ -8,7 +8,8 @@ internal static class RuntimeSelection {
     internal const string Journal = "runtime-install.json";
     private const string LastSuccess = "last-success.json";
     internal record ConfirmationStamp(string Intent, string Selection, string? Success, string? CoreJournal);
-    internal record Pending(Settings Settings, Rollback? Rollback, string? Source);
+    internal record ControllerBaseline(Guid IntentId, string? SourceSelection, string StagedSelection, string? Success, string? CoreJournal);
+    internal record Pending(Settings Settings, Rollback? Rollback, string? Source, ControllerBaseline? Baseline);
     internal record Rollback(string? Previous, string? Backup, string[] Retain);
     private record Snapshot(string Kind, string Name, DateTime Created, Dictionary<string, string> Files);
     private const string SnapshotKind = "windows-settings-snapshot";
@@ -56,13 +57,15 @@ internal static class RuntimeSelection {
         var rollback = intent.TryGetProperty("rollback", out var saved) ? saved.Deserialize<Rollback>() : null;
         if (!Maintenance.Same(candidate.StatePath, settings.StatePath) || !Maintenance.Same(candidate.DataPath, settings.DataPath))
             throw new IOException("The pending runtime belongs to different data or updater folders.");
-        return new Pending(candidate, rollback, Field(intent, "source"));
+        var baseline = intent.TryGetProperty("controllerBaseline", out var stored)
+            ? stored.Deserialize<ControllerBaseline>() : null;
+        return new Pending(candidate, rollback, Field(intent, "source"), baseline);
     }
 
     internal static Rollback PrepareRollback(Settings settings) {
         if (ReadPending(settings) is { } pending) {
             ValidatePending(settings, pending);
-            EnsureExpectedSelection(settings, pending);
+            EnsureExpectedSelection(settings, pending, replacing: true);
             // A failed candidate can modify live data. Keep the snapshot from before that candidate.
             return pending.Rollback ?? throw new IOException("Confirm the existing pending runtime before replacing its legacy selection.");
         }
@@ -99,15 +102,22 @@ internal static class RuntimeSelection {
     }
 
     internal static void Stage(Settings settings, string runtime, Rollback rollback, Action<Settings>? saveSettings) {
+        if (ReadPending(settings) is { } interrupted)
+            EnsureExpectedSelection(settings, interrupted, replacing: true);
         var pending = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!;
         pending.RuntimePath = runtime;
         pending.Configured = true;
         var source = PreviewLifecycle.SelectedRuntime(settings);
+        var state = settings.StatePath;
+        var pointer = Read(Path.Combine(state, "current.json"));
+        var baseline = new ControllerBaseline(Guid.NewGuid(), Raw(pointer), PreviewLifecycle.SelectionJson(runtime, pointer),
+            Raw(Read(Path.Combine(state, LastSuccess))), Raw(Read(Path.Combine(state, "journal.json"))));
         var intent = JsonSerializer.SerializeToNode(pending)!.AsObject();
         intent["source"] = source;
         intent["rollback"] = JsonSerializer.SerializeToNode(rollback);
-        Settings.Atomic(Path.Combine(settings.StatePath, Journal), intent.ToJsonString());
-        Select(settings, new Pending(pending, rollback, source), saveSettings);
+        intent["controllerBaseline"] = JsonSerializer.SerializeToNode(baseline);
+        Settings.Atomic(Path.Combine(state, Journal), intent.ToJsonString());
+        Select(settings, new Pending(pending, rollback, source, baseline), saveSettings);
     }
 
     internal static void ValidatePending(Settings settings, Pending pending) {
@@ -180,15 +190,37 @@ internal static class RuntimeSelection {
         saveSettings?.Invoke(pending.Settings);
     }
 
-    private static string? EnsureExpectedSelection(Settings settings, Pending pending) {
-        var selected = PreviewLifecycle.SelectedRuntime(settings);
-        if (pending.Rollback != null &&
-            !(selected != null && Maintenance.Same(selected, pending.Settings.RuntimePath!)) &&
-            !(selected == null && pending.Source == null) &&
-            !(selected != null && pending.Source != null && Maintenance.Same(selected, pending.Source)))
-            throw new IOException("The startup selection conflicts with a pending install. Preserve both for recovery.");
+    private static string? EnsureExpectedSelection(Settings settings, Pending pending, bool replacing = false) {
+        if (pending.Baseline is not { IntentId: var id, StagedSelection: not null } baseline || id == Guid.Empty)
+            throw new IOException("The pending installation has no controller baseline. Preserve its files and reconcile the selection before retrying.");
+
+        var state = settings.StatePath;
+        var pointer = Read(Path.Combine(state, "current.json"));
+        var success = Read(Path.Combine(state, LastSuccess));
+        var core = Read(Path.Combine(state, "journal.json"));
+        var rawPointer = Raw(pointer);
+        var selected = Field(pointer, "release") ?? settings.RuntimePath;
+        var candidate = pending.Settings.RuntimePath;
+        var isCandidate = selected != null && candidate != null && Maintenance.Same(selected, candidate);
+        var isSource = selected == null ? pending.Source == null :
+            pending.Source != null && Maintenance.Same(selected, pending.Source);
+        var ownCommit = isCandidate && pending.Rollback is { } rollback &&
+            Field(success, "settingsIntentId") == id.ToString("D") &&
+            Field(success, "release") == candidate && Field(success, "previous") == rollback.Previous &&
+            Field(success, "backup") == rollback.Backup;
+        var matchesPointer = (isSource && rawPointer == baseline.SourceSelection) ||
+            (isCandidate && rawPointer == baseline.StagedSelection) ||
+            (ownCommit && rawPointer == PreviewLifecycle.SelectionJson(candidate!, default));
+
+        if (Raw(core) != baseline.CoreJournal || !matchesPointer || (Raw(success) != baseline.Success && !ownCommit))
+            throw new IOException("The controller state conflicts with a pending install. Preserve both for recovery.");
+        if (replacing && ownCommit)
+            throw new IOException("Finish confirming the committed runtime before replacing it. The rollback state was preserved.");
         return selected;
     }
+
+    private static string? Raw(JsonElement metadata) =>
+        metadata.ValueKind == JsonValueKind.Undefined ? null : metadata.GetRawText();
 
     private static ConfirmationStamp ReadConfirmationStamp(string state) {
         string? ReadText(string name) {
@@ -209,6 +241,7 @@ internal static class RuntimeSelection {
     private static Pending ValidateConfirmation(Settings settings, string runtime) {
         var pending = ReadPending(settings) ?? throw new IOException("The runtime installation journal disappeared before confirmation.");
         ValidatePending(settings, pending);
+        EnsureExpectedSelection(settings, pending);
         var core = Read(Path.Combine(settings.StatePath, "journal.json"));
         if (core.ValueKind != JsonValueKind.Undefined && !RuntimeRetention.Terminal(core))
             throw new IOException("Resolve the controller recovery journal before confirming the runtime.");
@@ -229,6 +262,7 @@ internal static class RuntimeSelection {
             rollback = rollback with { Retain = retain };
             Write(Path.Combine(settings.StatePath, LastSuccess), new {
                 release = runtime, previous = rollback.Previous, backup = rollback.Backup,
+                settingsIntentId = pending.Baseline!.IntentId.ToString("D"),
                 completedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             });
             if (Field(selection, "previous") != null || Field(selection, "backup") != null)

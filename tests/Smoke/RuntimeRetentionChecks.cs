@@ -195,13 +195,30 @@ internal static class RuntimeRetentionChecks {
         Require(File.ReadAllText(journal) == original && !File.Exists(Success(settings)), "Recovery changed the pending or confirmed state.");
         Directory.Move(movedSnapshot, rollback.Backup!);
 
+        var legacyIntent = System.Text.Json.Nodes.JsonNode.Parse(original)!.AsObject();
+        legacyIntent.Remove("controllerBaseline");
+        Settings.Atomic(journal, legacyIntent.ToJsonString());
+        var pointer = Path.Combine(state, "current.json");
+        var originalPointer = File.ReadAllText(pointer);
+        using (var legacy = new Manager(settings, _ => throw new Exception("Legacy recovery persisted settings.")))
+            Require(legacy.Error?.Contains("no controller baseline") == true, "Restart accepted a baseline-free journal.");
+        try {
+            Leased(settings, () => RuntimeSelection.PrepareRollback(settings));
+            throw new Exception("Installer accepted a baseline-free journal.");
+        } catch (IOException error) when (error.Message.Contains("no controller baseline")) {}
+        Require(File.ReadAllText(pointer) == originalPointer && File.ReadAllText(journal) == legacyIntent.ToJsonString(),
+            "Recovery changed the selection or legacy journal.");
+
+        Settings.Atomic(journal, original);
+        // Model an interruption after saving the intent and before publishing its first pointer.
+        File.Delete(pointer);
         using var recovered = new Manager(settings, _ => {});
-        Require(recovered.Error == null && recovered.Settings.RuntimePath == candidate &&
+        Require(PreviewLifecycle.SelectedRuntime(settings) == candidate && recovered.Error == null && recovered.Settings.RuntimePath == candidate &&
             File.ReadAllText(journal) == original && !File.Exists(Success(settings)),
             "Restart did not replay the real journal while preserving the confirmation boundary.");
     }
 
-    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait, bool exitBeforeRestart = false, bool competingController = false) {
+    internal static void CheckFailedLaunch(string root, string core, Action<Task> wait, bool exitBeforeRestart = false, bool competingController = false, bool reselectSource = false) {
         var state = Folder(root, "state");
         var earlier = Prepared(state, 'a');
         var confirmed = Prepared(state, 'b', api: true);
@@ -295,8 +312,8 @@ internal static class RuntimeRetentionChecks {
                     try {
                         process.Kill(entireProcessTree: true);
                         Require(process.WaitForExit(10000), "The interrupted supervisor did not exit.");
-                        winner = Prepared(state, 'e', api: true);
-                        Leased(settings, () => ApiUpgrade(settings, confirmed, winner, '2'));
+                        winner = reselectSource ? confirmed : Prepared(state, 'e', api: true);
+                        Leased(settings, () => ApiUpgrade(settings, reselectSource ? earlier : confirmed, winner, '2'));
                         winnerSuccess = File.ReadAllText(Success(settings));
                         interrupted.SetResult();
                     } catch (Exception error) { interrupted.SetException(error); }
@@ -324,7 +341,8 @@ internal static class RuntimeRetentionChecks {
             }
             Require(PreviewLifecycle.SelectedRuntime(settings) == winner && File.ReadAllText(Success(settings)) == winnerSuccess &&
                 File.ReadAllText(journal) == intent && Directory.Exists(winner), "A stale manager changed the winning controller's records.");
-            Restore(settings, confirmed, root);
+            var winnerBackup = Restore(settings, reselectSource ? earlier : confirmed, root);
+            Require(Path.GetFileName(winnerBackup) == new string('2', 32), "Recovery did not restore the competing controller's new snapshot.");
             return;
         }
         string snapshot;

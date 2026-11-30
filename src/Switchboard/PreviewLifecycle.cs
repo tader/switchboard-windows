@@ -52,11 +52,14 @@ internal static class PreviewLifecycle {
         // Replaying this after a crash only skips bindings already acknowledged by that helper.
         if (!Supports(pending.RuntimePath)) Retire(current);
         var pointer = Path.Combine(current.StatePath, "current.json");
-        var selected = RuntimeSelection.Read(pointer);
-        var previous = RuntimeSelection.Field(selected, "previous");
-        var backup = RuntimeSelection.Field(selected, "backup");
-        if (previous == null && backup == null) RuntimeSelection.Write(pointer, new { release = pending.RuntimePath });
-        else RuntimeSelection.Write(pointer, new { release = pending.RuntimePath, previous, backup });
+        Settings.Atomic(pointer, SelectionJson(pending.RuntimePath, RuntimeSelection.Read(pointer)));
+    }
+    internal static string SelectionJson(string runtime, JsonElement previousSelection) {
+        var previous = RuntimeSelection.Field(previousSelection, "previous");
+        var backup = RuntimeSelection.Field(previousSelection, "backup");
+        return previous == null && backup == null
+            ? JsonSerializer.Serialize(new { release = runtime })
+            : JsonSerializer.Serialize(new { release = runtime, previous, backup });
     }
     internal static void ResetCopiedIdentity(string statePath) {
         var file = Path.Combine(statePath, "activity-preview-control.json");
