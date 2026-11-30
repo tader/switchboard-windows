@@ -19,7 +19,10 @@ internal sealed class WindowsRetentionTree : IDisposable {
 
     private WindowsRetentionTree(string path, bool delete) {
         Path = path;
-        handle = Open(path, delete ? 0x10080u : 0x80u, follow: false);
+        // FILE_READ_DATA / FILE_LIST_DIRECTORY makes this a data-access handle.
+        // Windows can exempt metadata-only opens from sharing checks.
+        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/82b364ce-6d7b-422f-8d88-4db32eea809a
+        handle = Open(path, delete ? 0x10081u : 0x81u, follow: false);
         try {
             if (!GetFileInformationByHandleEx(handle, 9, out var info, 8)) throw Error(path);
             attributes = (FileAttributes)info.Attributes;
