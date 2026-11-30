@@ -41,8 +41,8 @@ internal sealed class WindowsRetentionTree : IDisposable {
             first.RequireDirectory(); chain.Add(first);
             var parts = full[drive.Length..].Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i < parts.Length; i++)
-                chain.Add(create ? chain[^1].CreateDirectory(parts[i], share: 7) :
-                    chain[^1].ChildDirectory(parts[i], share: freeze ? (i == parts.Length - 1 ? 5u : 1u) : 7u)!);
+                chain.Add(create ? chain[^1].CreateDirectory(parts[i], share: 3) :
+                    chain[^1].ChildDirectory(parts[i], share: freeze ? (i == parts.Length - 1 ? 5u : 1u) : 3u)!);
             var result = chain[^1];
             result.ancestors.AddRange(chain.Take(chain.Count - 1));
             return result;
@@ -213,7 +213,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
 
     private static SafeFileHandle OpenAbsolute(string path, uint access, bool follow) {
         var literal = path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
-        var file = CreateFileW(literal, access, 7, IntPtr.Zero, 3, 0x02000000u | (follow ? 0u : 0x00200000u), IntPtr.Zero);
+        var file = CreateFileW(literal, access, follow ? 7u : 3u, IntPtr.Zero, 3, 0x02000000u | (follow ? 0u : 0x00200000u), IntPtr.Zero);
         if (!file.IsInvalid) return file;
         var error = Error(path); file.Dispose(); throw error;
     }

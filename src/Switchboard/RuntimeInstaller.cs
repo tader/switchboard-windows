@@ -84,8 +84,8 @@ public static class RuntimeInstaller {
             using var boundary = WindowsRetentionTree.Pin(settings.StatePath);
             Settings.PrivateFolder(Path.Combine(settings.StatePath, "releases"));
             Settings.PrivateFolder(Path.Combine(settings.StatePath, "backups"));
-            using var releaseRoot = boundary.ChildDirectory("releases", share: 7);
-            using var backupRoot = boundary.ChildDirectory("backups", share: 7);
+            using var releaseRoot = boundary.ChildDirectory("releases", share: 3);
+            using var backupRoot = boundary.ChildDirectory("backups", share: 3);
             RuntimeSelection.EnsureData(settings);
             using var server=Lease(Path.Combine(settings.DataPath,".server-lease.db"));
             if(File.Exists(Path.Combine(settings.DataPath,".server-lock"))) throw new Exception("A server lock remains. Preserve the folders and resolve the previous instance before installing.");

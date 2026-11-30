@@ -415,7 +415,7 @@ internal static class RuntimeRetentionChecks {
         using (var boundary = WindowsRetentionTree.Pin(state))
         using (var stageRoot = boundary.CreateDirectory(".runtime-staging"))
         using (var transfer = stageRoot.CreateDirectory("download.partial", publishable: true))
-        using (var releaseRoot = boundary.ChildDirectory("releases", share: 7)) {
+        using (var releaseRoot = boundary.ChildDirectory("releases", share: 3)) {
             transfer.WriteText("payload", "download bytes");
             transfer.Publish(releaseRoot!, "published");
             Require(File.ReadAllText(Path.Combine(releases, "published", "payload")) == "download bytes", "Handle-relative staging publication failed.");
