@@ -129,6 +129,7 @@ class Program {
         if (args.Length == 1 && args[0] == "--retention") {
             var fixture = Path.Combine(Path.GetTempPath(), "switchboard-retention-" + Guid.NewGuid());
             try {
+                RuntimeRetentionChecks.CheckReviewRegressions(Path.Combine(fixture, "review"));
                 RuntimeRetentionChecks.CheckDirectoryBoundary(Path.Combine(fixture, "boundary"));
                 RuntimeRetentionChecks.CheckPruning(Path.Combine(fixture, "pruning"));
                 RuntimeRetentionChecks.CheckRestart(Path.Combine(fixture, "restart"));
@@ -300,6 +301,8 @@ class Program {
             if(args.Length>1) {
                 RelocationChecks.Run(Path.Combine(root,"RelocationRecovery"),Path.GetFullPath(args[1]));
                 PreviewChecks.Run(Path.Combine(root,"PreviewLifecycle"),Path.GetFullPath(args[1]));
+                RuntimeRetentionChecks.CheckReviewRegressions(Path.Combine(root, "RuntimeReviewRegressions"));
+                RuntimeRetentionChecks.CheckRollbackBoot(Path.Combine(root, "RuntimeRollbackBoot"), Path.GetFullPath(args[1]), Wait);
                 RuntimeRetentionChecks.CheckDirectoryBoundary(Path.Combine(root, "RuntimeDirectoryBoundary"));
                 RuntimeRetentionChecks.CheckPruning(Path.Combine(root, "RuntimeRetention"));
                 RuntimeRetentionChecks.CheckRestart(Path.Combine(root, "RuntimeRetentionRestart"));

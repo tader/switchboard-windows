@@ -49,12 +49,16 @@ folder until publication under the lease. Cleanup failures are logged in
 `windows-retention.json` record retries at manager restart or the next confirmed
 Settings update using current recovery records.
 
-The Windows sweep pins each directory ancestor with handles that deny rename
-and deletion, opens children with `FILE_FLAG_OPEN_REPARSE_POINT`, and deletes
-through the opened handle. Linked roots are skipped; child junctions and other
-reparse points are removed as objects without visiting their targets. No saved
-deletion plan can authorize a later replacement: each retry rereads confirmation,
-rollback and recovery records before opening the current entries. The native
-finalizer runs after the serving supervisor releases its controller lease. Its
-initial runtime is the confirmed active runtime and remains protected; a changed
+The Windows sweep enumerates and opens children relative to pinned directory
+handles, with no-follow semantics and no write/delete sharing. Staging is pinned
+before its first write and published by handle under the controller lease.
+Linked roots are rejected; child junctions are removed without visiting targets.
+The versioned retry intent records the original state, release and backup root
+identities before the install journal is cleared. Replaced roots defer cleanup;
+successful cleanup retires the intent. Recovery history is validated before the
+replacement rollback record is published, and active updates defer replay.
+Protection uses NTFS identities rather than Unicode normalization or case folding,
+including intermediate recovery aliases and resolved native snapshot sidecars.
+The native finalizer runs after the serving supervisor releases its controller
+lease; its initial runtime remains the confirmed active runtime. A changed
 controller selection prevents confirmation.

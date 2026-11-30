@@ -276,6 +276,201 @@ internal static class RuntimeRetentionChecks {
         Restore(settings, previous, root);
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectoryForMutation(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+
+    internal static void CheckReviewRegressions(string root) {
+        var state = Folder(root, "state");
+        var previous = Prepared(state, 'a');
+        var active = Prepared(state, 'b');
+        var settings = Fixture(root, previous);
+        RuntimeSelection.Write(Success(settings), new { release = previous, previous = (string?)null, backup = (string?)null });
+        RuntimeSelection.Rollback rollback = null!;
+        Leased(settings, () => {
+            rollback = RuntimeSelection.PrepareRollback(settings);
+            RuntimeSelection.Stage(settings, active, rollback, null);
+        });
+        var pending = Path.Combine(state, RuntimeSelection.Journal);
+        var intent = File.ReadAllText(pending);
+        var oldSuccess = File.Exists(Success(settings)) ? File.ReadAllText(Success(settings)) : null;
+        var history = Folder(state, "history");
+        var invalid = Path.Combine(history, "invalid.json");
+        File.WriteAllText(invalid, "invalid JSON");
+        try { Leased(settings, () => RuntimeSelection.Confirm(settings, active)); throw new Exception("Invalid recovery history was accepted."); }
+        catch (JsonException) {}
+        Require(File.ReadAllText(pending) == intent && (File.Exists(Success(settings)) ? File.ReadAllText(Success(settings)) : null) == oldSuccess,
+            "Recovery validation changed the pending intent or prior success record.");
+        File.Delete(invalid);
+        var retry = Path.Combine(state, RuntimeRetention.RetryFile);
+        Directory.CreateDirectory(retry);
+        try { Leased(settings, () => RuntimeSelection.Confirm(settings, active)); throw new Exception("Unwritable retry intent was accepted."); }
+        catch (IOException) {}
+        Require(File.ReadAllText(pending) == intent && File.ReadAllText(Success(settings)) == oldSuccess, "Failed retry persistence cleared the pending install.");
+        Directory.Delete(retry);
+        Leased(settings, () => RuntimeSelection.Confirm(settings, active));
+        Require(!File.Exists(retry), "Completed cleanup did not retire its retry intent.");
+
+        var releases = Path.Combine(state, "releases");
+        var backups = Path.Combine(state, "backups");
+        var locked = Path.Combine(backups, "locked");
+        File.WriteAllText(locked, "retry without another install");
+        using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+            Require(File.Exists(retry), "Locked cleanup lost its original retry intent.");
+            var savedRetry = File.ReadAllText(retry);
+            var savedRoot = releases + "-original";
+            Directory.Move(releases, savedRoot);
+            Directory.CreateDirectory(releases);
+            var replacement = Path.Combine(releases, "replacement-sentinel");
+            File.WriteAllText(replacement, "replacement");
+            using (var restarted = new Manager(settings, _ => {})) {}
+            Require(File.ReadAllText(replacement) == "replacement" && File.ReadAllText(retry) == savedRetry,
+                "Restart swept substituted roots or discarded original identities.");
+            Directory.Delete(releases, true); Directory.Move(savedRoot, releases);
+        }
+        var core = Path.Combine(state, "journal.json");
+        RuntimeSelection.Write(core, new { phase = "applying", target = active, previous });
+        using (var restarted = new Manager(settings, _ => {})) {}
+        Require(File.Exists(locked) && File.Exists(retry), "Replay swept during an active API update.");
+        File.Delete(core);
+        using (var restarted = new Manager(settings, _ => {})) {}
+        Require(!File.Exists(locked) && !File.Exists(retry), "Original-root retry required another install.");
+
+        string snapshot = "";
+        Leased(settings, () => snapshot = RuntimeSelection.PrepareRollback(settings).Backup!);
+        var middle = Path.Combine(backups, "middle");
+        var first = Path.Combine(releases, "first");
+        Junction(middle, snapshot); Junction(first, middle);
+        var recovery = Path.Combine(history, "recovery.json");
+        RuntimeSelection.Write(recovery, new { phase = "recovery-required", backup = first });
+        var decoy = active + ".native.json"; File.WriteAllText(decoy, "not a snapshot sidecar");
+        var composed = Folder(releases, "é");
+        var decomposed = Folder(releases, "e\u0301");
+        RuntimeSelection.Write(Path.Combine(history, "unicode.json"), new { phase = "recovery-required", target = composed });
+        var readOnly = Path.Combine(backups, "readonly"); File.WriteAllText(readOnly, "obsolete"); File.SetAttributes(readOnly, FileAttributes.ReadOnly);
+        var mutationChecked = false;
+        WindowsRetentionTree.Enumerated = path => {
+            if (path != releases) return;
+            using var mutation = OpenDirectoryForMutation(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            Require(mutation.IsInvalid && System.Runtime.InteropServices.Marshal.GetLastWin32Error() == 32,
+                "A directory pinned for enumeration allowed a write handle for an in-place reparse change.");
+            mutationChecked = true;
+        };
+        var aliasLock = Path.Combine(backups, "alias-locked"); File.WriteAllText(aliasLock, "retry aliases");
+        using (File.Open(aliasLock, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            try { Leased(settings, () => RuntimeRetention.Prune(state, active, rollback)); }
+            finally { WindowsRetentionTree.Enumerated = null; }
+        }
+        using (var restarted = new Manager(settings, _ => {})) {}
+        Require(!File.Exists(retry) && !File.Exists(aliasLock), "Alias retry did not retire its intent.");
+        Require(mutationChecked, "No handle-relative enumeration was exercised.");
+        Require(File.ReadAllText(Path.Combine(first, "switchboard.db")) == "database" &&
+            RuntimeSelection.TrySnapshot(state, snapshot, out _), "Chained recovery alias or resolved native sidecar was lost.");
+        Require(!File.Exists(decoy) && Directory.Exists(composed) && !Directory.Exists(decomposed) && !File.Exists(readOnly),
+            "Distinct Unicode names, decoy sidecars or obsolete read-only files survived.");
+
+        // Case-sensitive NTFS directories contain distinct identities for these names.
+        using (var command = Process.Start(new ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{releases}\" enable") { UseShellExecute = false, CreateNoWindow = true })!) {
+            command.WaitForExit(); Require(command.ExitCode == 0, "Could not enable case-sensitive NTFS fixture.");
+        }
+        var upper = Folder(releases, "Case"); var lower = Folder(releases, "case");
+        RuntimeSelection.Write(Path.Combine(history, "case.json"), new { phase = "recovery-required", target = upper });
+        Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+        Require(Directory.Exists(upper) && !Directory.Exists(lower), "Distinct case-sensitive NTFS sibling was retained.");
+        File.Delete(recovery);
+        Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+        Require(!Directory.Exists(first) && !Directory.Exists(middle), "Unreferenced recovery alias chain survived.");
+
+        var outside = Folder(root, "outside");
+        File.WriteAllText(Path.Combine(outside, "sentinel"), "unchanged");
+        var stagingParent = Path.Combine(state, ".runtime-staging"); Junction(stagingParent, outside);
+        using (var boundary = WindowsRetentionTree.Pin(state)) {
+            try { using var rejected = boundary.CreateDirectory(".runtime-staging"); throw new Exception("Linked staging parent was accepted."); }
+            catch (IOException) {}
+        }
+        Require(Directory.GetFiles(outside).Select(Path.GetFileName).SequenceEqual(new[] { "sentinel" }) &&
+            File.ReadAllText(Path.Combine(outside, "sentinel")) == "unchanged", "Staging wrote through an external junction.");
+        Directory.Delete(stagingParent);
+        using (var boundary = WindowsRetentionTree.Pin(state))
+        using (var stageRoot = boundary.CreateDirectory(".runtime-staging"))
+        using (var transfer = stageRoot.CreateDirectory("download.partial", publishable: true))
+        using (var releaseRoot = boundary.ChildDirectory("releases")) {
+            transfer.WriteText("payload", "download bytes");
+            transfer.Publish(releaseRoot!, "published");
+            Require(File.ReadAllText(Path.Combine(releases, "published", "payload")) == "download bytes", "Handle-relative staging publication failed.");
+        }
+        Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
+    }
+
+    internal static void CheckRollbackBoot(string root, string core, Action<Task> wait) {
+        var state = Folder(root, "state");
+        var data = Folder(root, "data");
+        var initial = Prepared(state, 'a');
+        var candidate = Prepared(state, 'c');
+        var sessionFile = Path.Combine(root, "session");
+        var start = new ProcessStartInfo(Path.Combine(core, "bin", "node.exe")) { WorkingDirectory = core, UseShellExecute = false, CreateNoWindow = true };
+        start.Environment["SWITCHBOARD_DATA_DIR"] = data;
+        start.Environment.Remove("NODE_OPTIONS"); start.Environment.Remove("NODE_PATH");
+        foreach (var argument in new[] { "--input-type=module", "-e", """
+            import { initDb, db } from './server/db.ts';
+            import { initKey } from './server/crypto.ts';
+            import { createUser, setPassword, createSession } from './server/users.ts';
+            import { writeFileSync } from 'node:fs';
+            initDb(); initKey();
+            const owner = createUser('rollback-owner', 'admin');
+            setPassword(owner.id, 'synthetic-password');
+            writeFileSync(process.argv[1], createSession(owner.id));
+            db.close();
+            """, sessionFile }) start.ArgumentList.Add(argument);
+        using (var child = Process.Start(start)!) { Require(child.WaitForExit(30000) && child.ExitCode == 0, "Could not seed the rollback session."); }
+        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0); socket.Start();
+        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
+        var settings = new Settings { StatePath = state, DataPath = data, RuntimePath = core, Configured = true, Port = port, BrowserUrl = $"http://127.0.0.1:{port}" };
+        using var http = new System.Net.Http.HttpClient { BaseAddress = new Uri(settings.ControlUrl), Timeout = TimeSpan.FromSeconds(20) };
+        http.DefaultRequestHeaders.Add("Cookie", "switchboard_session=" + File.ReadAllText(sessionFile));
+        http.DefaultRequestHeaders.Add("Origin", settings.ControlUrl);
+        async Task Ready(Manager manager) {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            while (!manager.ServerStarted) { if (manager.Error != null) throw new Exception(manager.Error); await Task.Delay(100, deadline.Token); }
+            using var response = await http.GetAsync("/readyz", deadline.Token); Require(response.IsSuccessStatusCode, "Rollback runtime did not boot.");
+        }
+        async Task<JsonElement> Policy() => JsonDocument.Parse(await http.GetStringAsync("/api/admin/activity-retention")).RootElement.Clone();
+        using (var manager = new Manager(settings, _ => {})) {
+            wait(manager.Start()); wait(Ready(manager));
+            var policy = Policy(); wait(policy);
+            var save = http.PutAsync("/api/admin/activity-retention", System.Net.Http.Json.JsonContent.Create(new { hours = 9, revision = policy.Result.GetProperty("revision") })); wait(save);
+            using var response = save.Result; Require(response.IsSuccessStatusCode, "Could not save the pre-update policy.");
+            wait(manager.Stop());
+        }
+        // Model API A→B, then an older Settings instance still naming A while its
+        // current pointer is missing. B is this real, source-built runtime.
+        Leased(settings, () => {
+            var apiSnapshot = Path.Combine(Folder(state, "backups"), new string('1', 32));
+            RuntimeInstaller.Copy(data, apiSnapshot);
+            RuntimeSelection.Write(Success(settings), new { release = core, previous = initial, backup = apiSnapshot });
+            RuntimeSelection.Write(Path.Combine(state, "current.json"), new { release = core });
+        });
+        File.Delete(Path.Combine(state, "current.json")); settings.RuntimePath = initial;
+        Leased(settings, () => {
+            var rollback = RuntimeSelection.PrepareRollback(settings);
+            Require(rollback.Previous == core, "Missing pointer paired B's data with stale Settings runtime A.");
+            RuntimeSelection.Stage(settings, candidate, rollback, null);
+            RuntimeSelection.Confirm(settings, candidate);
+        });
+        var record = RuntimeSelection.Read(Success(settings));
+        var restored = Path.Combine(root, "restored-data");
+        RuntimeInstaller.Copy(RuntimeSelection.Field(record, "backup")!, restored);
+        var rollbackSettings = new Settings { StatePath = Folder(root, "restore-state"), DataPath = restored,
+            RuntimePath = RuntimeSelection.Field(record, "previous"), Configured = true, Port = port, BrowserUrl = settings.BrowserUrl };
+        using (var manager = new Manager(rollbackSettings, _ => {})) {
+            wait(manager.Start()); wait(Ready(manager));
+            var policy = Policy(); wait(policy);
+            Require(policy.Result.GetProperty("hours").GetInt32() == 9, "Restored B lost its policy or the original authenticated session.");
+            wait(manager.Stop());
+        }
+        Console.WriteLine("PASS: missing current pointer restored and booted confirmed B with original session and policy.");
+    }
+
     internal static void CheckRestart(string root) {
         var setup = Folder(root, "first-install");
         var first = new Settings { DataPath = Path.Combine(setup, "data"), StatePath = Folder(setup, "state") };

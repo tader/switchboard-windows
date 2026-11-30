@@ -36,7 +36,9 @@ public static class RuntimeInstaller {
         Install(settings, progress, cancellation, null);
 
     internal static async Task<string> Install(Settings settings, Action<string> progress, CancellationToken cancellation, Action<Settings>? saveSettings) {
-        settings.Validate(); Settings.PrivateFolder(settings.StatePath);
+        settings.Validate();
+        using var stagingState = WindowsRetentionTree.Pin(settings.StatePath, create: true);
+        Settings.PrivateFolder(settings.StatePath);
         var tag = await SelectedTag(settings.Channel, settings.Pin, cancellation);
         var name = $"runtime-win32-{Arch}.json";
         var prefix = "https://github.com/tader/switchboard/releases/download/" + Uri.EscapeDataString(tag) + "/";
@@ -46,33 +48,36 @@ public static class RuntimeInstaller {
         if (manifest.GetProperty("origin").GetString() != "tader/switchboard" || manifest.GetProperty("platform").GetString() != "win32" || manifest.GetProperty("arch").GetString() != Arch || manifest.GetProperty("version").GetString() != tag.TrimStart('v') || manifest.GetProperty("protocol").GetInt32() != 1 || manifest.GetProperty("archive").GetString() != archiveName || !System.Text.RegularExpressions.Regex.IsMatch(revision, "^[a-f0-9]{40}$")) throw new Exception("Incompatible runtime metadata.");
         var commit = JsonDocument.Parse(await GithubApi.Get("https://api.github.com/repos/tader/switchboard/commits/" + Uri.EscapeDataString(tag), cancellation)).RootElement;
         if (commit.GetProperty("sha").GetString() != revision) throw new Exception("Release revision does not match its runtime.");
-        var stage = Path.Combine(settings.StatePath, ".runtime-staging", Guid.NewGuid() + ".partial"); Settings.PrivateFolder(stage);
+        using var stagingRoot = stagingState.CreateDirectory(".runtime-staging");
+        using var transfer = stagingRoot.CreateDirectory(Guid.NewGuid() + ".partial", publishable: true);
+        var stage = transfer.Path;
         try {
             var archive = Path.Combine(stage, "download.tar.gz");
             using (var response = await client.GetAsync(prefix + archiveName, HttpCompletionOption.ResponseHeadersRead,cancellation)) {
                 response.EnsureSuccessStatusCode();
                 var host = response.RequestMessage!.RequestUri!.Host;
                 if (host is not ("github.com" or "release-assets.githubusercontent.com" or "objects.githubusercontent.com")) throw new Exception("Untrusted runtime origin.");
-                await using var input = await response.Content.ReadAsStreamAsync(cancellation); await using var output = File.Create(archive);
+                await using var input = await response.Content.ReadAsStreamAsync(cancellation); await using var output = transfer.CreateFile("download.tar.gz");
                 var buffer = new byte[65536]; long received = 0; int count;
                 while ((count = await input.ReadAsync(buffer, cancellation)) > 0) { received += count; if (received > 512L*1024*1024) throw new Exception("Runtime exceeds download limit."); await output.WriteAsync(buffer.AsMemory(0,count)); progress(response.Content.Headers.ContentLength is long total ? $"Downloading… {received*100/total}% · {received/1048576} MB" : $"Downloading… {received/1048576} MB"); }
             }
-            if (Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(archive))).ToLowerInvariant() != manifest.GetProperty("sha256").GetString()) throw new Exception("Runtime checksum mismatch.");
+            using (var downloaded = transfer.OpenRead("download.tar.gz"))
+                if (Convert.ToHexString(SHA256.HashData(downloaded)).ToLowerInvariant() != manifest.GetProperty("sha256").GetString()) throw new Exception("Runtime checksum mismatch.");
             progress("Verifying and unpacking…");
-            using (var file = File.OpenRead(archive)) using (var gzip = new GZipStream(file, CompressionMode.Decompress)) using (var tar = new TarReader(gzip)) {
+            using (var file = transfer.OpenRead("download.tar.gz")) using (var gzip = new GZipStream(file, CompressionMode.Decompress)) using (var tar = new TarReader(gzip)) {
                 var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase); long size=0;
                 while (tar.GetNextEntry() is { } entry) {
                     cancellation.ThrowIfCancellationRequested();
                     var parts = entry.Name.TrimEnd('/').Split('/');
                     if (parts.Any(p => p.Length==0 || p is "." or ".." || p.EndsWith('.') || p.EndsWith(' ') || p.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || System.Text.RegularExpressions.Regex.IsMatch(p, "^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[.]|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) || !names.Add(entry.Name.TrimEnd('/')) || entry.EntryType is not (TarEntryType.Directory or TarEntryType.RegularFile or TarEntryType.V7RegularFile)) throw new Exception("Unsafe runtime archive.");
                     size += entry.Length; if(size>1024L*1024*1024) throw new Exception("Expanded runtime exceeds limit.");
-                    var destination = Path.Combine(stage, Path.Combine(parts));
-                    if(entry.EntryType==TarEntryType.Directory) Directory.CreateDirectory(destination); else { Directory.CreateDirectory(Path.GetDirectoryName(destination)!); entry.ExtractToFile(destination,false); }
+                    if(entry.EntryType==TarEntryType.Directory) transfer.MakeDirectories(parts);
+                    else { using var input = entry.DataStream ?? Stream.Null; transfer.Extract(parts, input); }
                 }
             }
-            File.Delete(archive);
-            var info=JsonDocument.Parse(File.ReadAllText(Path.Combine(stage,"build-info.json"))).RootElement;
-            var package=JsonDocument.Parse(File.ReadAllText(Path.Combine(stage,"package.json"))).RootElement;
+            transfer.Remove("download.tar.gz");
+            var info=transfer.ReadJson("build-info.json");
+            var package=transfer.ReadJson("package.json");
             if(package.GetProperty("managedUpgradeProtocol").GetInt32()!=1 || package.GetProperty("version").GetString()!=manifest.GetProperty("version").GetString() || info.GetProperty("version").GetString()!=manifest.GetProperty("version").GetString())throw new Exception("Incompatible runtime build metadata.");
             if(info.GetProperty("revision").GetString()!=revision || info.GetProperty("platform").GetString()!="win32" || info.GetProperty("arch").GetString()!=Arch || !File.Exists(Path.Combine(stage,"bin","node.exe"))) throw new Exception("Runtime identity mismatch.");
             using var controller=Lease(Path.Combine(settings.StatePath,"controller-lease.db"));
@@ -104,11 +109,18 @@ public static class RuntimeInstaller {
             } finally { await Settings.RemoveFolder(rehearsal); }
             progress("Finishing installation…");
             cancellation.ThrowIfCancellationRequested();
-            File.WriteAllText(Path.Combine(stage,"runtime.json"),manifest.GetRawText()); File.WriteAllText(Path.Combine(stage,".prepared"),"");
-            var final=Path.Combine(settings.StatePath,"releases",revision+"-"+Guid.NewGuid()); Directory.Move(stage,final);
+            transfer.WriteText("runtime.json",manifest.GetRawText()); transfer.WriteText(".prepared","");
+            var nameOnDisk = revision+"-"+Guid.NewGuid();
+            transfer.Publish(releaseRoot!, nameOnDisk);
+            var final=transfer.Path;
             RuntimeSelection.Stage(settings, final, rollback, saveSettings);
             return final;
-        } finally { await Settings.RemoveFolder(stage); }
+        } finally {
+            transfer.Dispose();
+            // The staging parent is still pinned, even on cancellation/failure.
+            try { if (stagingRoot.ChildIdentity(Path.GetFileName(stage)) != null) stagingRoot.Remove(Path.GetFileName(stage)); }
+            catch (IOException error) { RuntimeRetention.Report(settings.StatePath, error); }
+        }
     }
     public static void Copy(string source,string target,bool root=true) {
         Settings.PrivateFolder(target);
