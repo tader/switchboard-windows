@@ -24,6 +24,8 @@ Password recovery requires a running server and fresh Windows Hello/PIN verifica
 
 Installation holds the core SQLite ownership leases, retains a verified full backup and rehearses database migrations on a copy. Unsupported reparse points are refused. Relocation copies and verifies new folders while retaining originals; select **Copy and verify folders when moving data**. Keep independent backups containing the database, encryption key, extension state and browser profiles together.
 
+After a successful Settings update and cleanup, the updater keeps one verified rollback pair: the previous runtime and its matching pre-update snapshot. Keep backups for longer-term recovery outside the configured updater's `backups` and `releases` folders.
+
 If installation reports an unresolved journal, preserve both data and updater folders before making recovery decisions. **Recover Server Lock** archives advisory lock metadata only after proving the ownership leases are free; it does not kill an unrelated process. Never delete lease databases to bypass ownership.
 
 ## Build
