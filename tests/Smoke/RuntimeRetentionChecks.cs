@@ -190,6 +190,10 @@ internal static class RuntimeRetentionChecks {
         void Sweep() => Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
         var loose = Path.Combine(backups, ".unknown");
         File.WriteAllText(loose, "receiptless bytes");
+        File.WriteAllText(@"\\?\" + Path.Combine(backups, "receiptless."), "literal dotted name");
+        File.WriteAllText(@"\\?\" + Path.Combine(backups, "AUX"), "literal device name");
+        var dotted = Folder(@"\\?\" + backups, "dotted.");
+        File.WriteAllText(Path.Combine(dotted, "payload"), "literal directory name");
         var manual = Folder(backups, "manual-copy");
         RuntimeInstaller.Copy(rollback.Backup!, manual);
         var abandoned = Folder(releases, "abandoned.partial");

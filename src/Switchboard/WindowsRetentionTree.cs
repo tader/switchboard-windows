@@ -79,7 +79,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
         BeforeOpen?.Invoke(path);
         using var child = new WindowsRetentionTree(path, true);
         if ((child.attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory) {
-            foreach (var entry in Directory.GetFileSystemEntries(path)) child.Remove(System.IO.Path.GetFileName(entry));
+            foreach (var entry in Directory.GetFileSystemEntries(Literal(path))) child.Remove(System.IO.Path.GetFileName(entry));
         }
         // FILE_DISPOSITION_INFO.DeleteFile is a one-byte BOOLEAN, not Win32 BOOL.
         byte disposition = 1;
@@ -107,12 +107,18 @@ internal sealed class WindowsRetentionTree : IDisposable {
 
     private static SafeFileHandle Open(string path, uint access, bool follow) {
         // READ | WRITE sharing permits an active server, but excludes DELETE sharing.
-        var handle = CreateFile(path, access, 3, IntPtr.Zero, 3, 0x02000000u | (follow ? 0u : 0x00200000u), IntPtr.Zero);
+        // Enumerated names must be opened literally, including trailing dots/spaces
+        // and device-like names. Win32 normalization could otherwise select a sibling.
+        var handle = CreateFile(Literal(path), access, 3, IntPtr.Zero, 3, 0x02000000u | (follow ? 0u : 0x00200000u), IntPtr.Zero);
         if (!handle.IsInvalid) return handle;
         var error = Error(path);
         handle.Dispose();
         throw error;
     }
+
+    private static string Literal(string path) =>
+        path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path :
+        path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
 
     private static IOException Error(string path) {
         var code = Marshal.GetLastWin32Error();
