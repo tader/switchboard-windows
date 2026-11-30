@@ -525,7 +525,9 @@ internal static class RuntimeRetentionChecks {
         WindowsRetentionTree.BeforeOpen = path => {
             if (path != retry || replaced) return;
             replaced = true;
-            File.Move(retry, savedIntent);
+            var bytes = File.ReadAllText(retry);
+            File.Delete(retry);
+            File.WriteAllText(savedIntent, bytes);
             Directory.CreateDirectory(retry);
             File.WriteAllText(Path.Combine(retry, "sentinel"), "replacement directory");
         };
@@ -539,7 +541,9 @@ internal static class RuntimeRetentionChecks {
         replaced = false;
         WindowsRetentionTree.BeforeOpen = path => {
             if (path != retry || replaced) return;
-            replaced = true; File.Move(retry, savedIntent); File.WriteAllText(retry, File.ReadAllText(savedIntent));
+            replaced = true;
+            var bytes = File.ReadAllText(retry);
+            File.Delete(retry); File.WriteAllText(savedIntent, bytes); File.WriteAllText(retry, bytes);
         };
         try { Restart(); } finally { WindowsRetentionTree.BeforeOpen = null; }
         Require(replaced && File.Exists(retry) && File.Exists(savedIntent), "Retirement removed an unverified replacement file.");
