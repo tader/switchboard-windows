@@ -380,6 +380,17 @@ internal static class RuntimeRetentionChecks {
         File.Delete(recovery);
         Leased(settings, () => RuntimeRetention.Prune(state, active, rollback));
         Require(!Directory.Exists(first) && !Directory.Exists(middle), "Unreferenced recovery alias chain survived.");
+        Require(Directory.GetFileSystemEntries(backups).Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal).SetEquals(
+            new[] { Path.GetFileName(rollback.Backup!), Path.GetFileName(rollback.Backup!) + ".native.json" }), "Review fixture backup survivors are not exact.");
+        Require(Directory.GetFileSystemEntries(releases).Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal).SetEquals(
+            new[] { Path.GetFileName(previous), Path.GetFileName(active), "é", "Case" }), "Review fixture release survivors are not exact.");
+        var successBeforeConflict = File.ReadAllText(Success(settings));
+        RuntimeSelection.Write(Path.Combine(state, "current.json"), new { release = previous });
+        try { Leased(settings, () => RuntimeSelection.PrepareRollback(settings)); throw new Exception("Conflicting current pointer was accepted."); }
+        catch (IOException error) when (error.Message.Contains("conflicts")) {}
+        Require(File.ReadAllText(Success(settings)) == successBeforeConflict, "Conflicting pointer changed confirmed rollback.");
+        RuntimeSelection.Write(Path.Combine(state, "current.json"), new { release = active });
+
 
         var outside = Folder(root, "outside");
         File.WriteAllText(Path.Combine(outside, "sentinel"), "unchanged");

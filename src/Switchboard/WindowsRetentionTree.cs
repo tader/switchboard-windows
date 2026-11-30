@@ -151,16 +151,29 @@ internal sealed class WindowsRetentionTree : IDisposable {
         using var folder = CreateDirectory(parts[0]); folder.MakeDirectories(parts[1..]);
     }
 
-    internal void Publish(WindowsRetentionTree destination, string name) {
+    internal void Publish(WindowsRetentionTree destination, string name, bool replace = false) {
         destination.ChildPath(name);
         var bytes = Encoding.Unicode.GetBytes(name);
         var buffer = Marshal.AllocHGlobal(20 + bytes.Length);
         try {
-            Marshal.WriteInt64(buffer, 0); Marshal.WriteIntPtr(buffer, 8, destination.handle.DangerousGetHandle());
+            Marshal.WriteInt64(buffer, replace ? 1L : 0L); Marshal.WriteIntPtr(buffer, 8, destination.handle.DangerousGetHandle());
             Marshal.WriteInt32(buffer, 16, bytes.Length); Marshal.Copy(bytes, 0, IntPtr.Add(buffer, 20), bytes.Length);
             Check(NtSetInformationFile(handle, out _, buffer, (uint)(20 + bytes.Length), 10), Path);
             Path = System.IO.Path.Combine(destination.Path, name);
         } finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    internal void Atomic(string name, string text) {
+        var temporary = name + "." + Guid.NewGuid() + ".tmp";
+        try {
+            using var file = Child(temporary, 0x110182, 2, 0x42);
+            RandomAccess.Write(file.handle, Encoding.UTF8.GetBytes(text), 0);
+            RandomAccess.FlushToDisk(file.handle);
+            file.Publish(this, name, replace: true);
+            RandomAccess.FlushToDisk(file.handle);
+        } finally {
+            if (ChildIdentity(temporary) != null) Remove(temporary);
+        }
     }
 
     private SafeFileHandle OpenRelative(string name, uint access, uint disposition, uint options) {

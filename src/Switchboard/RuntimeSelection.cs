@@ -73,7 +73,12 @@ internal static class RuntimeSelection {
         var confirmed = Read(Path.Combine(settings.StatePath, LastSuccess));
         // A confirmed API generation is authoritative when an older manager's
         // Settings fallback is stale and current.json has been lost.
-        var previous = Field(current, "release") ?? Field(confirmed, "release") ?? settings.RuntimePath;
+        var selected = Field(current, "release");
+        var confirmedRelease = Field(confirmed, "release");
+        if (selected != null && confirmedRelease != null &&
+            WindowsRetentionTree.Resolve(selected) != WindowsRetentionTree.Resolve(confirmedRelease))
+            throw new IOException("The current pointer conflicts with the confirmed runtime. Preserve both for recovery.");
+        var previous = selected ?? confirmedRelease ?? settings.RuntimePath;
         if (previous == null) {
             if (confirmed.ValueKind != JsonValueKind.Undefined)
                 throw new IOException("The existing runtime selection is unavailable. Preserve it for recovery.");
