@@ -309,6 +309,16 @@ internal static class RuntimeRetentionChecks {
         Require(File.ReadAllText(pending) == intent && (File.Exists(Success(settings)) ? File.ReadAllText(Success(settings)) : null) == oldSuccess,
             "Recovery validation changed the pending intent or prior success record.");
         File.Delete(invalid);
+        var unreadableSnapshot = Folder(Path.Combine(state, "backups"), Guid.NewGuid().ToString());
+        File.WriteAllText(Path.Combine(unreadableSnapshot, "payload"), "recovery bytes");
+        var requiredSidecar = unreadableSnapshot + ".native.json";
+        File.WriteAllText(requiredSidecar, "invalid JSON");
+        RuntimeSelection.Write(invalid, new { phase = "recovery-required", backup = unreadableSnapshot });
+        try { Leased(settings, () => RuntimeSelection.Confirm(settings, active)); throw new Exception("Invalid required native metadata was accepted."); }
+        catch (JsonException) {}
+        Require(File.ReadAllText(pending) == intent && File.ReadAllText(Success(settings)) == oldSuccess,
+            "Required native recovery validation changed prior success or the pending intent.");
+        File.Delete(invalid); File.Delete(requiredSidecar);
         var retry = Path.Combine(state, RuntimeRetention.RetryFile);
         Directory.CreateDirectory(retry);
         try { Leased(settings, () => RuntimeSelection.Confirm(settings, active)); throw new Exception("Unwritable retry intent was accepted."); }

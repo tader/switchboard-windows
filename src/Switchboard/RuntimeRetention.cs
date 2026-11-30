@@ -13,7 +13,12 @@ internal static class RuntimeRetention {
 
     internal static void ValidateRecovery(string state) {
         using var boundary = WindowsRetentionTree.Pin(state);
-        _ = Recovery(boundary);
+        var paths = AliasPaths(Recovery(boundary));
+        using var backups = boundary.ChildDirectory("backups", optional: true);
+        if (backups != null) foreach (var path in paths) {
+            if (Member(backups, path) is { } name)
+                _ = RuntimeSelection.TrySnapshot(state, Path.Combine(backups.Path, name), out _);
+        }
     }
 
     private static List<string> Recovery(WindowsRetentionTree boundary) {
@@ -36,7 +41,7 @@ internal static class RuntimeRetention {
         using var boundary = WindowsRetentionTree.Pin(state);
         using var releases = boundary.ChildDirectory("releases", optional: true);
         using var backups = boundary.ChildDirectory("backups", optional: true);
-        _ = Recovery(boundary); // Must succeed before overwriting last-success or the retry intent.
+        ValidateRecovery(state); // Includes alias resolution and required native sidecars, before publication.
         var previous = boundary.ReadJson(RetryFile);
         if (previous.ValueKind != JsonValueKind.Undefined && previous.Deserialize<Retry>() is { Version: 2 } existing && existing.Intent == intent) {
             CheckRoots(existing, boundary, releases, backups);
@@ -98,16 +103,7 @@ internal static class RuntimeRetention {
         foreach (var root in new[] { releases, backups }.OfType<WindowsRetentionTree>()) {
             var protectedIds = new HashSet<WindowsRetentionTree.Identity>();
             foreach (var path in paths) {
-                var prefix = Path.TrimEndingDirectorySeparator(LexicalPath(root.Path)) + Path.DirectorySeparatorChar;
-                if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                // A case-folded prefix is only a cheap candidate filter. In a
-                // case-sensitive state directory, Releases and releases can be
-                // different roots; only the actual parent identity establishes membership.
-                try {
-                    using var referenceRoot = WindowsRetentionTree.Pin(path[..(prefix.Length - 1)]);
-                    if (referenceRoot.Id != root.Id) continue;
-                } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { continue; }
-                var name = path[prefix.Length..].Split(Path.DirectorySeparatorChar)[0];
+                if (Member(root, path) is not { } name) continue;
                 if (root.ChildIdentity(name) is { } id) protectedIds.Add(id);
                 // Only native snapshots get adjacent sidecars. Resolve aliases first;
                 // a decoy release.native.json is ordinary disposable storage.
@@ -121,6 +117,18 @@ internal static class RuntimeRetention {
             }
         }
         if (complete) boundary.Remove(RetryFile);
+    }
+
+    private static string? Member(WindowsRetentionTree root, string path) {
+        var prefix = Path.TrimEndingDirectorySeparator(LexicalPath(root.Path)) + Path.DirectorySeparatorChar;
+        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        // Text is only a candidate filter; case-distinct parents must have the
+        // actual configured root identity before any child can be protected.
+        try {
+            using var referenceRoot = WindowsRetentionTree.Pin(path[..(prefix.Length - 1)]);
+            if (referenceRoot.Id != root.Id) return null;
+        } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        return path[prefix.Length..].Split(Path.DirectorySeparatorChar)[0];
     }
 
     // Expand every intermediate link, rather than retaining only the first alias
