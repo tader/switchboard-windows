@@ -34,8 +34,12 @@ internal static class RuntimeSelection {
         new[] { "release", "previous", "target", "backup" }.Select(name => Field(document, name)).OfType<string>();
 
     internal static void EnsureData(Settings settings) {
-        if (RuntimeRetention.HasKind(settings.DataPath, FileAttributes.Directory)) return;
         var state = settings.StatePath;
+        if (RuntimeRetention.HasKind(settings.DataPath, FileAttributes.Directory)) {
+            if (Path.Exists(Path.Combine(state, LastSuccess)) && !HasDatabase(settings.DataPath))
+                throw new IOException("The confirmed Switchboard database is unavailable. Restore it before continuing.");
+            return;
+        }
         if (Path.Exists(settings.DataPath) || settings.Configured || settings.RuntimePath != null ||
             new[] { Journal, "current.json", LastSuccess }.Any(name => Path.Exists(Path.Combine(state, name))))
             throw new IOException("The existing Switchboard data folder is unavailable. Restore it before continuing.");

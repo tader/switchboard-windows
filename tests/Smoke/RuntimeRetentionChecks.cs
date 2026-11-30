@@ -67,8 +67,6 @@ internal static class RuntimeRetentionChecks {
         var initial = Prepared(state, 'a');
         var api = Prepared(state, 'b', api: true);
         var native = Prepared(state, 'c');
-        var secondApi = Prepared(state, 'd', api: true);
-        var final = Prepared(state, 'e');
         var settings = Fixture(root, initial);
         var backups = Folder(state, "backups");
         var releases = Path.Combine(state, "releases");
@@ -96,9 +94,11 @@ internal static class RuntimeRetentionChecks {
             Require(File.Exists(Path.Combine(state, "runtime-cleanup.log")), "The sharing violation was not reported.");
         }
 
+        var secondApi = Prepared(state, 'd', api: true);
         Leased(settings, () => ApiUpgrade(settings, native, secondApi, '2'));
         var secondApiBackup = Restore(settings, native, root);
         // Use a conflicting legacy pointer field and an unresolved history entry.
+        var final = Prepared(state, 'e');
         var unresolved = Prepared(state, '9');
         RuntimeSelection.Write(Path.Combine(state, "current.json"), new { release = secondApi, previous = unresolved });
         RuntimeSelection.Write(Path.Combine(state, "history", "unresolved.json"), new { phase = "recovery-required", backup = nativeBackup });
@@ -115,6 +115,20 @@ internal static class RuntimeRetentionChecks {
     }
 
     internal static void CheckRestart(string root) {
+        var setup = Folder(root, "first-install");
+        var first = new Settings { DataPath = Path.Combine(setup, "data"), StatePath = Folder(setup, "state") };
+        RuntimeSelection.EnsureData(first);
+        var initial = Prepared(first.StatePath, 'a');
+        Leased(first, () => {
+            RuntimeSelection.Stage(first, initial, RuntimeSelection.PrepareRollback(first), null);
+            Require(!File.Exists(Success(first)), "First install was confirmed before startup.");
+            File.WriteAllText(Path.Combine(first.DataPath, "switchboard.db"), "created at startup");
+            RuntimeSelection.Confirm(first, initial);
+        });
+        var record = RuntimeSelection.Read(Success(first));
+        Require(RuntimeSelection.Field(record, "release") == initial && RuntimeSelection.Field(record, "previous") == null &&
+            RuntimeSelection.Field(record, "backup") == null, "First install published a spurious rollback pair.");
+
         var state = Folder(root, "state");
         var previous = Prepared(state, 'a');
         var candidate = Prepared(state, 'b');
