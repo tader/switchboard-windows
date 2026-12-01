@@ -23,7 +23,7 @@ public static class AppUpdates {
         if(!CanCheck){if(!automatic)System.Windows.MessageBox.Show(owner,"App updates are disabled in development builds.","Windows app updates");return;}
         if (busy || manager.Busy) return;
         busy = true;
-        string? temporary = null;
+        AppUpdateTransfer? transfer = null;
         try {
             var keyStream = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/Assets/update-public-key.pem"));
             if (keyStream == null) { if (!automatic) System.Windows.MessageBox.Show(owner,"App updates are not configured for this development build.","Windows app updates"); return; }
@@ -33,7 +33,8 @@ public static class AppUpdates {
             var signature = await client.GetByteArrayAsync(prefix + "releases." + channel + ".json.sig");
             using var reader = new StreamReader(keyStream.Stream);
             if (!VerifyFeed(feed, signature, await reader.ReadToEndAsync())) throw new Exception("The app update feed signature is invalid.");
-            temporary = Path.Combine(Settings.Root,"UpdateDownloads",Guid.NewGuid().ToString()); Settings.PrivateFolder(temporary);
+            transfer = AppUpdateTransfer.Create(Settings.Root);
+            var temporary = transfer.Path;
             await File.WriteAllBytesAsync(Path.Combine(temporary,"releases." + channel + ".json"), feed);
             var updater = new UpdateManager(temporary, new UpdateOptions { ExplicitChannel = channel, MaximumDeltasBeforeFallback = -1 });
             var update = await updater.CheckForUpdatesAsync();
@@ -52,9 +53,12 @@ public static class AppUpdates {
             if (bytes.LongLength != asset.GetProperty("Size").GetInt64() || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(asset.GetProperty("SHA256").GetString(),StringComparison.OrdinalIgnoreCase)) throw new Exception("The app update package failed verification.");
             await File.WriteAllBytesAsync(Path.Combine(temporary,file),bytes);
             await updater.DownloadUpdatesAsync(update);
+            // Velopack now owns its local package. ApplyUpdatesAndRestart exits the process.
+            transfer.Dispose();
+            transfer = null;
             if (!await manager.Stop()) return;
             updater.ApplyUpdatesAndRestart(update);
         } catch (Exception e) { if (!automatic) System.Windows.MessageBox.Show(owner,e.Message,"Windows app update unavailable"); }
-        finally { try{if(temporary!=null)await Settings.RemoveFolder(temporary);}catch(IOException){}busy=false; }
+        finally { transfer?.Dispose(); busy = false; }
     }
 }

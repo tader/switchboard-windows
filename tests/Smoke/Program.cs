@@ -134,6 +134,8 @@ class Program {
                 RuntimeRetentionChecks.CheckDirectoryBoundary(Path.Combine(fixture, "boundary"));
                 RuntimeRetentionChecks.CheckPruning(Path.Combine(fixture, "pruning"));
                 RuntimeRetentionChecks.CheckRestart(Path.Combine(fixture, "restart"));
+                AppUpdateTransferChecks.Run(Path.Combine(fixture, "app-update-transfer"));
+                Console.WriteLine("PASS: app update transfers preserve active work and reclaim abandoned staging without following junctions.");
                 Console.WriteLine("PASS: directory retention, junction boundaries, replacement, recovery, rollback, interruption and locked-file retry.");
                 return 0;
             } finally { if (Directory.Exists(fixture)) Directory.Delete(fixture, true); }

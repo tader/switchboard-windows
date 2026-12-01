@@ -80,8 +80,8 @@ internal sealed class WindowsRetentionTree : IDisposable {
         catch { child?.Dispose(); throw; }
     }
 
-    internal WindowsRetentionTree CreateDirectory(string name, bool publishable = false, uint share = 3) {
-        var child = Child(name, publishable ? 0x110081u : 0x100081u, 3, 1, publishable ? 1u : share);
+    internal WindowsRetentionTree CreateDirectory(string name, bool publishable = false, uint share = 3, bool exclusive = false) {
+        var child = Child(name, publishable ? 0x110081u : 0x100081u, exclusive ? 2u : 3u, 1, publishable ? 1u : share);
         try { child.RequireDirectory(); return child; } catch { child.Dispose(); throw; }
     }
 
@@ -115,10 +115,11 @@ internal sealed class WindowsRetentionTree : IDisposable {
         return names.ToArray();
     }
 
-    internal void Remove(string name, IReadOnlyCollection<Entry>? protectedEntries = null) {
+    internal void Remove(string name, IReadOnlyCollection<Entry>? protectedEntries = null, Identity? expected = null) {
         var path = ChildPath(name);
         BeforeOpen?.Invoke(path);
         using var child = Child(name, 0x110081);
+        if (expected != null && child.Id != expected) throw new IOException("The cleanup entry was replaced.");
         if (IsProtected(name, child.Id, protectedEntries)) return;
         if ((child.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory)
             foreach (var entry in child.Names()) child.Remove(entry, protectedEntries);

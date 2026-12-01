@@ -88,10 +88,14 @@ jobs:
       - name: Exercise real tray app entry point
         shell: pwsh
         run: |
+          $transfer = Join-Path $env:LOCALAPPDATA ("Switchboard/UpdateDownloads/" + [Guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $transfer -Force | Out-Null
+          Set-Content (Join-Path $transfer 'partial.nupkg') 'interrupted transfer'
           $app = Start-Process ".dist/${{ matrix.rid }}/Switchboard.exe" -ArgumentList '--show-settings' -PassThru
           try {
             Start-Sleep 5
             $app.Refresh()
+            if (Test-Path $transfer) { throw 'App startup did not reclaim the interrupted transfer' }
             if ($app.HasExited -or $app.MainWindowTitle -ne 'Switchboard') { throw 'App did not open settings' }
             $app.CloseMainWindow() | Out-Null
             Start-Sleep 1

@@ -159,7 +159,7 @@ internal static class RuntimeRetentionChecks {
 
     private sealed class InterruptedSweep : Exception {}
 
-    private static void Junction(string path, string target) {
+    internal static void Junction(string path, string target) {
         using var command = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{path}\" \"{target}\"") {
             UseShellExecute = false, CreateNoWindow = true
         })!;
