@@ -126,6 +126,10 @@ class Program {
         Require(!item.Available && tray.CurrentIcon==normal && tray.Tooltip=="Switchboard: Not running","Tray badge did not clear");
     }
     [STAThread] static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--sharing") {
+            SharingChecks.Run(Wait, Descendants);
+            return 0;
+        }
         if (args.Length == 1 && args[0] == "--retention") {
             var fixture = Path.Combine(Path.GetTempPath(), "switchboard-retention-" + Guid.NewGuid());
             try {

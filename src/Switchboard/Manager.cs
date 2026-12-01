@@ -42,6 +42,10 @@ public sealed class Manager : IDisposable {
     internal Action<Process>? ServingRuntimeAcknowledged { get; set; }
     private Process? child;
     private Task? reader;
+    internal SharingPipe Sharing { get; }
+    internal PublicSharing PublicSharing { get; }
+    private string? observedCore;
+    internal bool CoreReplacementConfirmed(string owner) => observedCore != null && observedCore != owner;
     private readonly SemaphoreSlim commands = new(1);
     private readonly System.Windows.Threading.DispatcherTimer poll = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool stopping;
@@ -55,6 +59,8 @@ public sealed class Manager : IDisposable {
     internal Manager(Settings? settings, Action<Settings> saveSettings) {
         Settings=settings??global::Switchboard.Settings.Load();
         this.saveSettings=saveSettings;
+        Sharing = new SharingPipe(SendSharing);
+        PublicSharing = new PublicSharing(this);
         Maintenance.RecoverCommittedRelocation(Settings);
         try { RecoverPendingSelection(); }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) {
@@ -74,7 +80,7 @@ public sealed class Manager : IDisposable {
                 ClearAccountStatus();
                 Notify();
             }
-            try { await Send(new { action = "status" }); }
+            try { await Send(new { action = "status" }); _ = PublicSharing.Health(); }
             catch (IOException) { ClearAccountStatus(); Notify(); }
         };
     }
@@ -92,6 +98,8 @@ public sealed class Manager : IDisposable {
     }
 
     private void ClearAccountStatus() {
+        Sharing.Reset();
+        PublicSharing.PipeLost(disposed || !Running);
         lastStatus=0;
         Attention=0;
         AccountReady=false;
@@ -124,6 +132,10 @@ public sealed class Manager : IDisposable {
         var needsConfirmation = RecoverPendingSelection();
         RuntimeSelection.EnsureData(Settings);
         global::Switchboard.Settings.PrivateFolder(Settings.StatePath);
+        // Reclaim a connector token left by a previous owner crash where possible.
+        // Sharing retries cleanup before launching; local startup remains available.
+        try { PublicSharing.ReclaimConnectorFiles(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         var serverEnvironment = GithubApi.ServerEnvironment(Settings, new GithubTokenStore().Read());
         var runtime = PreviewLifecycle.SelectedRuntime(Settings) ?? throw new InvalidOperationException("Install a runtime first.");
         var start = new ProcessStartInfo(Path.Combine(runtime, "bin", "node.exe")) { WorkingDirectory = runtime, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
@@ -131,6 +143,7 @@ public sealed class Manager : IDisposable {
         start.Environment.Remove("SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN");
         start.Environment.Remove("NODE_OPTIONS"); start.Environment.Remove("NODE_PATH");
         Session = Guid.NewGuid();
+        observedCore = null;
         ClearAccountStatus();
         Status = "Starting…";
         child = Process.Start(start) ?? throw new Exception("Could not start Switchboard.");
@@ -149,7 +162,9 @@ public sealed class Manager : IDisposable {
         try { while (await process.StandardOutput.ReadLineAsync() is { } line) {
             if (line.Length > 1024 * 1024) throw new Exception("Invalid manager response.");
             var before=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState);
-            var m = JsonDocument.Parse(line).RootElement;
+            using var document = JsonDocument.Parse(line);
+            var m = document.RootElement;
+            var sharingChanged = false;
             switch (m.GetProperty("event").GetString()) {
                 case "started":
                     if (disposed || stopping || Status=="Stopping…" || process.HasExited) break;
@@ -177,6 +192,8 @@ public sealed class Manager : IDisposable {
                 case "status":
                     UpdateState=m.TryGetProperty("job",out var jobState)&&jobState.ValueKind==JsonValueKind.Object&&jobState.TryGetProperty("state",out var jobPhase)?jobPhase.GetString()??"":"";
                     if (!ServerStarted) break;
+                    observedCore = SharingPipe.ReadString(SharingPipe.Field(m, "sharing"), "instance") ?? observedCore;
+                    sharingChanged = Sharing.AcceptStatus(m);
                     if (m.TryGetProperty("ready", out var ready) && ready.ValueKind is JsonValueKind.True or JsonValueKind.False) {
                         lastStatus=Environment.TickCount64;
                         AccountReady = ready.GetBoolean();
@@ -184,12 +201,14 @@ public sealed class Manager : IDisposable {
                         Attention = AccountReady && m.TryGetProperty("attention", out var attention) &&
                             attention.ValueKind == JsonValueKind.Number && attention.TryGetInt32(out var count) ? Math.Max(0,count) : 0;
                     } else ClearAccountStatus();
+                    PublicSharing.Observe(m);
                     break;
                 case "server-failed":
                     servingStamp = null;
                     if (stopping && servingNeedsFinalization) await Send(new { action = "quit" });
                     servingNeedsFinalization = false;
                     ClearAccountStatus();
+                    PublicSharing.PipeLost(true);
                     Status = "Not running";
                     Error = "The server stopped repeatedly. Check the logs before starting it again.";
                     break;
@@ -224,8 +243,13 @@ public sealed class Manager : IDisposable {
                             await Send(new { action = "quit" });
                         }
                         ClearAccountStatus();
+                        PublicSharing.PipeLost(true);
                         Status = "Not running";
                     }
+                    break;
+                case "sharing-result":
+                    sharingChanged = Sharing.AcceptResult(m);
+                    if (sharingChanged) PublicSharing.PipeLost(false);
                     break;
                 case "account-result": if (m.GetProperty("requestId").GetString() == accountId) account?.TrySetResult(m.Clone()); break;
                 case "error":
@@ -242,15 +266,30 @@ public sealed class Manager : IDisposable {
                     }
                     break;
             }
-            if(before!=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState))Notify();
+            if(sharingChanged || before!=(Status,AccountReady,NeedsAccountSetup,Attention,Error,UpdateState))Notify();
         } } catch { Error = "The local manager disconnected. Stop and inspect the recovery journal."; }
-        finally { ClearAccountStatus(); poll.Stop(); if(ReferenceEquals(child,process)){servingNeedsFinalization=false;job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
+        finally { ClearAccountStatus(); PublicSharing.PipeLost(true); poll.Stop(); if(ReferenceEquals(child,process)){servingNeedsFinalization=false;job.Dispose();if(!disposed)job=new Job();}Status = "Not running"; Notify(); }
     }
     private static T WithRuntimeLeases<T>(Settings settings, Func<T> action) {
         using var controller = RuntimeInstaller.Lease(Path.Combine(settings.StatePath, "controller-lease.db"));
         RuntimeSelection.EnsureData(settings);
         using var server = RuntimeInstaller.Lease(Path.Combine(settings.DataPath, ".server-lease.db"));
         return action();
+    }
+
+    private async Task SendSharing(object message, CancellationToken cancellation) {
+        var owner = child;
+        var session = Session;
+        await commands.WaitAsync(cancellation);
+        try {
+            cancellation.ThrowIfCancellationRequested();
+            if (Session != session || !ReferenceEquals(child, owner) || owner is not { HasExited: false } || !ServerStarted)
+                throw new IOException("The local manager pipe is unavailable.");
+            await owner.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message));
+            await owner.StandardInput.FlushAsync();
+        } finally {
+            commands.Release();
+        }
     }
 
     private async Task Send(object message) {
@@ -317,5 +356,5 @@ public sealed class Manager : IDisposable {
         if (install != null) saveSettings(Settings);
         Status = "Not running";
     }
-    public void Dispose() { disposed=true;poll.Stop(); job.Dispose(); child?.Dispose(); }
+    public void Dispose() { disposed=true;Sharing.Reset();PublicSharing.PipeLost(true);poll.Stop(); job.Dispose(); child?.Dispose(); }
 }

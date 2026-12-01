@@ -25,7 +25,7 @@ public sealed class GithubTokenStore {
     [DllImport("advapi32.dll", EntryPoint="CredDeleteW", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool DeleteCredential(string target, uint type, uint flags);
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr credential);
-    static Exception Failure() => new Exception("Could not access the GitHub token in Windows Credential Manager. Check your Windows sign-in and retry.");
+    static Exception Failure() => new Exception("Could not access the token in Windows Credential Manager. Check your Windows sign-in and retry.");
     public string? Read() {
         if (!ReadCredential(target, 1, 0, out var pointer)) {
             if (Marshal.GetLastWin32Error() == 1168) return null;
@@ -44,12 +44,15 @@ public sealed class GithubTokenStore {
             throw new Exception("Enter a GitHub token without spaces or line breaks (maximum 2560 bytes).");
         return token;
     }
-    public void Save(string value) {
-        var bytes = Encoding.UTF8.GetBytes(Validate(value));
+    public void Save(string value) => SaveCredential(Validate(value));
+    internal void SaveCredential(string value) {
+        if (Encoding.UTF8.GetByteCount(value) is < 1 or > 2560)
+            throw new InvalidOperationException("The credential does not fit in Windows Credential Manager.");
+        var bytes = Encoding.UTF8.GetBytes(value);
         var blob = Marshal.AllocHGlobal(bytes.Length);
         try {
             Marshal.Copy(bytes, 0, blob, bytes.Length);
-            var credential = new Credential { Type=1, TargetName=target, UserName="GitHub", CredentialBlob=blob, CredentialBlobSize=(uint)bytes.Length, Persist=2 };
+            var credential = new Credential { Type=1, TargetName=target, UserName="Switchboard", CredentialBlob=blob, CredentialBlobSize=(uint)bytes.Length, Persist=2 };
             if (!WriteCredential(ref credential, 0)) throw Failure();
         } finally { for(var i=0;i<bytes.Length;i++)Marshal.WriteByte(blob,i,0); Marshal.FreeHGlobal(blob); Array.Clear(bytes); }
     }
