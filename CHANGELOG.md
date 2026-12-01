@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.3](https://github.com/tader/switchboard-windows/compare/v0.4.2...v0.4.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* reclaim Windows app update transfers ([d148569](https://github.com/tader/switchboard-windows/commit/d14856904577d797080c19ff1e42708b91fceb87))
+* reclaim Windows app update transfers ([ed0dccd](https://github.com/tader/switchboard-windows/commit/ed0dccd504b2759e68f4f0df9a5bac865e216b7e))
+* verify the cached update package and preserve legacy transfers ([0780141](https://github.com/tader/switchboard-windows/commit/0780141fc93147e63f58a65839d546c3ce54fd00))
+
 ## [0.4.2](https://github.com/tader/switchboard-windows/compare/v0.4.1...v0.4.2) (2026-11-30)
 
 
