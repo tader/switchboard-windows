@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/tader/switchboard-windows/compare/v0.4.3...v0.5.0) (2026-12-01)
+
+
+### Features
+
+* add Cloudflare sharing on Windows (TDR-65) ([#17](https://github.com/tader/switchboard-windows/issues/17)) ([4f8f76e](https://github.com/tader/switchboard-windows/commit/4f8f76e35b7616e4ed5c100fa5ab9560e22cca55))
+
 ## [0.4.3](https://github.com/tader/switchboard-windows/compare/v0.4.2...v0.4.3) (2026-12-01)
 
 
