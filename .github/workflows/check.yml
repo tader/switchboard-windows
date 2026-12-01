@@ -10,6 +10,27 @@ on:
 permissions:
   contents: read
 jobs:
+  installed-upgrades:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with: {dotnet-version: '10.0.x'}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with: {node-version: '24'}
+      - name: Exercise authenticated installed-app upgrades
+        shell: pwsh
+        run: |
+          git rev-parse HEAD
+          python tests/Smoke/installed-upgrades.py "$env:RUNNER_TEMP/switchboard-installed-upgrades" win-x64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: installed-upgrade-evidence
+          path: |
+            ${{ runner.temp }}/switchboard-installed-upgrades/events.jsonl
+            ${{ runner.temp }}/switchboard-installed-upgrades/setup.log
   retention:
     strategy:
       matrix:
@@ -88,10 +109,14 @@ jobs:
       - name: Exercise real tray app entry point
         shell: pwsh
         run: |
+          $transfer = Join-Path $env:LOCALAPPDATA ("Switchboard/UpdateDownloads/" + [Guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $transfer -Force | Out-Null
+          Set-Content (Join-Path $transfer 'partial.nupkg') 'interrupted transfer'
           $app = Start-Process ".dist/${{ matrix.rid }}/Switchboard.exe" -ArgumentList '--show-settings' -PassThru
           try {
             Start-Sleep 5
             $app.Refresh()
+            if (Test-Path $transfer) { throw 'App startup did not reclaim the interrupted transfer' }
             if ($app.HasExited -or $app.MainWindowTitle -ne 'Switchboard') { throw 'App did not open settings' }
             $app.CloseMainWindow() | Out-Null
             Start-Sleep 1

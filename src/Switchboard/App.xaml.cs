@@ -10,6 +10,12 @@ public partial class App : System.Windows.Application {
     private MainWindow? settings;
     private readonly System.Windows.Threading.DispatcherTimer updateTimer = new() { Interval = TimeSpan.FromDays(1) };
     protected override void OnStartup(StartupEventArgs e) {
+#if APP_UPGRADE_FIXTURE
+        if (e.Args is ["--legacy-transfer-fixture", var fixtureRoot]) {
+            AppUpgradeFixture.StartLegacyTransfer(fixtureRoot);
+            return;
+        }
+#endif
         Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         ThemeMode=System.Windows.ThemeMode.System;
         base.OnStartup(e);
@@ -17,6 +23,16 @@ public partial class App : System.Windows.Application {
         var pipeName="Switchboard-activate-"+System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
         if (!first) {try{using var pipe=new System.IO.Pipes.NamedPipeClientStream(".",pipeName,System.IO.Pipes.PipeDirection.Out);pipe.Connect(2000);pipe.Write(System.Text.Encoding.UTF8.GetBytes("show-settings"));}catch(System.IO.IOException){}catch(TimeoutException){}Shutdown();return;}
 
+#if APP_UPGRADE_FIXTURE
+        AppUpgradeFixture.Record("launch");
+        updateTimer.Interval = TimeSpan.FromSeconds(3);
+#endif
+        _ = Task.Run(() => {
+            AppUpdateTransfer.Reclaim(Settings.Root);
+#if APP_UPGRADE_FIXTURE
+            AppUpgradeFixture.Record("startup-sweep");
+#endif
+        });
         try { manager = new Manager(); } catch(Exception error) {System.Windows.MessageBox.Show(error.Message,"Switchboard needs attention");Shutdown();return;}
         async Task CheckUpdates() { if (manager.Settings.AutomaticAppChecks) { settings ??= new MainWindow(manager); await AppUpdates.Check(settings, manager, true); } }
         updateTimer.Tick += async (_, _) => await CheckUpdates(); updateTimer.Start();
@@ -49,6 +65,14 @@ public partial class App : System.Windows.Application {
         });
         tray.Update(manager.ServerStatus,manager.Attention);
         if (!manager.Settings.Configured || Maintenance.PendingRelocation(manager.Settings)!=null || e.Args.Contains("--show-settings")) ShowSettings();
+#if APP_UPGRADE_FIXTURE
+        void RecordRuntimeReady() {
+            if (!manager.ServerStarted) return;
+            manager.Changed -= RecordRuntimeReady;
+            AppUpgradeFixture.Record("runtime-ready");
+        }
+        manager.Changed += RecordRuntimeReady;
+#endif
         if (manager.Settings.Configured && manager.Settings.StartServer) _ = manager.Start();
     }
     private Task StartFromTray() => settings?.StartServer() ?? manager!.Start();
