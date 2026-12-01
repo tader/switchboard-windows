@@ -44,6 +44,7 @@ public partial class App : System.Windows.Application {
         var menu = tray.Menu;
         Forms.ToolStripItem Add(string title, Action action) => menu.Items.Add(title, null, (_, _) => Dispatcher.Invoke(action));
         Add("Settings…", ShowSettings);
+        Add("Public sharing…", () => { ShowSettings(); settings!.FocusPublicSharing(); });
         var openItem=Add("Open Switchboard", manager.Open);
         var startItem=Add("Start", async () => await StartFromTray());
         var stopItem=Add("Stop", async () => await manager.Stop());

@@ -9,7 +9,7 @@ using System.Windows.Shapes;
 using System.Windows.Media;
 using Microsoft.Win32;
 namespace Switchboard;
-public sealed class MainWindow : Window {
+public sealed partial class MainWindow : Window {
     readonly Manager manager; readonly StackPanel body=new(){Margin=new Thickness(24)};
     readonly StackPanel header = new() { Margin=new Thickness(24,12,24,0) };
     readonly StackPanel footer = new() { Margin=new Thickness(24,0,24,12) };
@@ -167,6 +167,8 @@ public sealed class MainWindow : Window {
             if (!forceBody && !manager.Busy && !manager.Running &&
                 Keyboard.FocusedElement is TextBox field && body.IsAncestorOf(field)) return;
             if (!forceBody && Keyboard.FocusedElement is PasswordBox entry && body.IsAncestorOf(entry)) return;
+            var sharingFocus = (Keyboard.FocusedElement as FrameworkElement) is { } focused && publicSharingPanel.IsAncestorOf(focused)
+                ? AutomationProperties.GetAutomationId(focused) : null;
             body.Children.Clear();
             footer.Children.Clear();
             if(!advanced){
@@ -184,6 +186,7 @@ public sealed class MainWindow : Window {
                         });
                     }
                 }
+                RenderPublicSharing();
                 Text("Startup",true);
                 Toggle("Start server when Switchboard opens",manager.Settings.StartServer,(settings,v)=>settings.StartServer=v);
                 StartupRegistration();
@@ -200,6 +203,7 @@ public sealed class MainWindow : Window {
                 VersionPinning();
                 Text("Maintenance",true);if(manager.UpdateState is "queued" or "preparing")Button("Cancel Server Update",manager.CancelServerUpdate,manager.Running);if(manager.UpdateState.Length>0)Text(manager.UpdateState);Button("Recover Server Lock…",()=>{if(System.Windows.MessageBox.Show(this,"Archive leftover lock metadata after checking exclusive ownership? Data stays in place.","Recover server lock",MessageBoxButton.OKCancel)==MessageBoxResult.OK)Maintenance.RecoverLock(manager.Settings);return Task.CompletedTask;},!manager.Running&&!manager.Busy);Button("Show Logs and Backups",()=>{manager.ShowLogs();return Task.CompletedTask;});Button("Reinstall Selected Release",manager.InstallAndStart,!manager.Busy);
             }
+            if (!string.IsNullOrEmpty(sharingFocus) && !advanced) RestoreSharingFocus(sharingFocus);
 
         });
     }

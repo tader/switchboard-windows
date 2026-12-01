@@ -11,6 +11,7 @@ namespace Switchboard;
 internal sealed record SharingLinks(string Web, string Api, string Mcp);
 
 internal sealed class SharingProof {
+    internal const string OriginServerName = "switchboard-ingress.local";
     private static readonly HttpClient PublicHttps = new(new HttpClientHandler {
         AllowAutoRedirect = false,
         UseCookies = false,

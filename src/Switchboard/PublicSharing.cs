@@ -1,0 +1,494 @@
+using System.IO;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Switchboard;
+
+internal sealed class PublicSharing(Manager manager) {
+    private const string Instant = "instant";
+    private const string Stable = "stable";
+    private string Root => Path.Combine(manager.Settings.StatePath, "public-sharing");
+    private string ReservationFile => Path.Combine(Root, "stable.json");
+    private const string CaFile = "origin-ca.pem";
+    private string CaPath => Path.Combine(Root, CaFile);
+    private SharingPipe Pipe => manager.Sharing;
+    private CloudflareHelper? helper;
+    private CancellationTokenSource? active;
+    private Task? connectorShutdown;
+    private CloudflareHelper? closingConnector;
+    private CancellationTokenSource? restartPending;
+    private string? generation;
+    private string? origin;
+    private string? autoInstance;
+    private string? owner;
+    private bool suppressAuto;
+    private bool retryOnReplacement;
+    private bool monitoring;
+    private bool providerBusy;
+    private bool stopping;
+    private int failures;
+    private int reconnectFailures;
+    private long nextHealthCheck;
+    internal string Mode => manager.Settings.SharingMode == Stable ? Stable : Instant;
+    internal bool Auto => Mode == Instant ? manager.Settings.InstantSharingAuto : manager.Settings.StableSharingAuto;
+    internal SharingLinks? Links { get; private set; }
+    internal string Status { get; private set; } = "Off";
+    internal bool InUse => active != null || helper != null || owner != null || stopping || providerBusy || restartPending != null;
+    internal bool Available => CloudflareHelper.Supported && manager.ServerStarted && Pipe.Supports(Mode);
+    internal bool CanStart => Available && !InUse && (Mode == Instant || Reservation is { Tunnel: not null, Current.Record: not null, PendingCutover: false });
+    internal bool CanSwitch => Links != null && !providerBusy;
+    internal bool CanStop => (active != null || helper != null || owner != null || restartPending != null) && !stopping;
+    internal bool CanConfigureAuto => Auto || CloudflareHelper.Installed(Root) &&
+        (Mode == Instant || Reservation?.Current.Record != null);
+    internal StableReservation? Reservation {
+        get {
+            try {
+                if (!File.Exists(ReservationFile)) return null;
+                var saved = JsonSerializer.Deserialize<StableReservation>(File.ReadAllText(ReservationFile));
+                return ValidReservation(saved) ? saved : null;
+            }
+            catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException) { return null; }
+        }
+    }
+
+    private void Report(string status, SharingLinks? links = null) {
+        if (Status == status && Links == links) return;
+        Status = status;
+        Links = links;
+        manager.Notify();
+    }
+
+    internal void Select(string mode, bool clearAuto) {
+        if (InUse || mode is not (Instant or Stable)) return;
+        SavePreference(settings => {
+            settings.SharingMode = mode;
+            if (clearAuto) SetAuto(settings, mode, false);
+        });
+        suppressAuto = true;
+        Report("Off");
+    }
+
+    internal void SetAuto(bool enabled) {
+        SavePreference(settings => SetAuto(settings, Mode, enabled));
+        suppressAuto = true;
+    }
+
+    private static void SetAuto(Settings settings, string mode, bool enabled) {
+        if (mode == Instant) settings.InstantSharingAuto = enabled;
+        else settings.StableSharingAuto = enabled;
+    }
+
+    private void SavePreference(Action<Settings> edit) {
+        var settings = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(manager.Settings))!;
+        edit(settings);
+        manager.ApplySettings(settings);
+    }
+
+    internal void ReclaimConnectorFiles() {
+        if (!Directory.Exists(Root) || helper != null) return;
+        // Only this manager owns this private connector directory.
+        foreach (var token in Directory.EnumerateFiles(Root, "connector-*.token")) File.Delete(token);
+    }
+
+    private void PrepareStorage() {
+        Settings.PrivateFolder(Root);
+        ReclaimConnectorFiles();
+    }
+
+    private async Task<(string Generation, string Target)> Prepare(string mode, CancellationToken cancellation) {
+        using var id = SharingIdentity.Load(Root, File.Exists(Path.Combine(manager.Settings.DataPath, "public-ingress.json")));
+        Settings.Atomic(CaPath, id.Certificate);
+        var prepared = await Pipe.Request(mode, "prepare", Args(("cert", id.Certificate), ("key", id.Key), ("mode", mode)), cancellation);
+        var target = SharingPipe.ReadString(prepared, "ingressUrl");
+        var fingerprint = SharingPipe.ReadString(prepared, "fingerprint256")?.Replace(":", "", StringComparison.Ordinal);
+        var idValue = SharingPipe.ReadString(prepared, "generation");
+        if (target == null || !Uri.TryCreate(target, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            uri.Host != IPAddress.Loopback.ToString() || target != "https://127.0.0.1:" + uri.Port ||
+            !string.Equals(id.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(idValue))
+            throw new IOException("Switchboard returned an unexpected private sharing endpoint.");
+        return (idValue, target);
+    }
+
+    internal async Task Start(bool resetFailures = true) {
+        if (!CanStart) return;
+        var mode = Mode;
+        autoInstance = Pipe.Instance;
+        retryOnReplacement = true;
+        if (resetFailures) failures = 0;
+        reconnectFailures = 0;
+        var operation = active = new CancellationTokenSource();
+        var cancellation = operation.Token;
+        owner = Pipe.Instance;
+        Report("Installing or checking the Cloudflare helper…");
+        try {
+            await FinishPreviousConnector();
+            PrepareStorage();
+            var exe = await CloudflareHelper.Install(Root, cancellation);
+            var (candidate, target) = await Prepare(mode, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (owner != Pipe.Instance) throw new IOException("The Switchboard runtime changed. Start the link again.");
+            generation = candidate;
+            var saved = mode == Stable ? Reservation : null;
+            var token = saved == null ? null : Credential(saved).Read();
+            if (mode == Stable && (saved == null || saved.Target != target || string.IsNullOrEmpty(token)))
+                throw new StableEndpointRecoveryException();
+            var connector = helper = new CloudflareHelper();
+            connector.Start(exe, Root, target, CaPath, token);
+            Report("Checking the public address…");
+            var host = saved == null ? await connector.Origin.WaitAsync(TimeSpan.FromSeconds(30), cancellation) : "https://" + saved.Current.Host;
+            if (mode == Instant) RememberInstant(host);
+            var links = await StageAndCommit(mode, candidate, host, connector, cancellation);
+            RequireOwner(mode, connector, cancellation);
+            origin = host;
+            connector.MarkVerified();
+            reconnectFailures = 0;
+            nextHealthCheck = Environment.TickCount64 + 5000;
+            Report("Online", links);
+        } catch (Exception error) {
+            if (!ReferenceEquals(active, operation) || cancellation.IsCancellationRequested) return;
+            retryOnReplacement = false;
+            var retired = await Stop(manual: false);
+            if (retired) Report(Message(error));
+        }
+    }
+
+    internal async Task<bool> Stop(bool manual = true) {
+        if (stopping) return false;
+        if (manual) {
+            suppressAuto = true;
+            retryOnReplacement = false;
+        }
+        stopping = true;
+        restartPending?.Cancel();
+        restartPending = null;
+        var operation = active;
+        active = null;
+        operation?.Cancel();
+        var connector = helper;
+        Report("Stopping…");
+        try {
+            if (owner != null && Pipe.Instance == owner)
+                await Pipe.Request(Mode, "stop");
+            else if (owner != null && manager.ServerStarted && !manager.CoreReplacementConfirmed(owner))
+                throw new IOException("Switchboard could not confirm that public access is off.");
+            if (connector != null) await connector.Stop();
+            await FinishPreviousConnector();
+            helper = null;
+            generation = origin = owner = null;
+            return true;
+        } catch (Exception error) {
+            Report(Message(error) + " Retry Stop.");
+            return false;
+        } finally {
+            operation?.Dispose();
+            stopping = false;
+            if (helper == null && owner == null && connectorShutdown == null) Report("Off");
+            else manager.Notify();
+        }
+    }
+
+    internal void PipeLost(bool closed) {
+        Links = null;
+        restartPending?.Cancel();
+        restartPending = null;
+        if (owner == null && active == null && helper == null) return;
+        var operation = active;
+        active = null;
+        operation?.Cancel();
+        operation?.Dispose();
+        if (closed) {
+            if (helper is { } connector) {
+                connector.CloseJob();
+                closingConnector = connector;
+                connectorShutdown ??= connector.Stop();
+            }
+            helper = null;
+            generation = origin = owner = null;
+        }
+        Report(closed ? "Off" : "Waiting for the Switchboard runtime…");
+    }
+
+    private async Task FinishPreviousConnector() {
+        if (closingConnector == null) return;
+        if (connectorShutdown == null || connectorShutdown.IsFaulted) connectorShutdown = closingConnector.Stop();
+        await connectorShutdown;
+        connectorShutdown = null;
+        closingConnector = null;
+    }
+
+    internal void Observe(JsonElement status) {
+        if (stopping) return;
+        if (owner != null && Pipe.Instance != owner) {
+            var replaced = manager.CoreReplacementConfirmed(owner);
+            PipeLost(replaced);
+            if (!replaced) return;
+        }
+        if (owner != null && Pipe.Instance == owner && active == null && !stopping) {
+            _ = Stop(manual: false);
+            return;
+        }
+        if (Links != null && generation != null && !monitoring) {
+            var snapshot = SharingPipe.Field(status, "sharing");
+            if (SharingPipe.ReadString(snapshot, "state") != "online" ||
+                SharingPipe.ReadString(snapshot, "generation") != generation ||
+                SharingPipe.ReadString(SharingPipe.Field(snapshot, "urls"), "web") != origin + "/")
+                _ = Stop(manual: false);
+        }
+        if (CanStart && Pipe.Instance != autoInstance && (retryOnReplacement || (Auto && !suppressAuto && CloudflareHelper.Installed(Root)))) {
+            _ = Start();
+        }
+    }
+
+    internal async Task Health() {
+        if (monitoring || stopping || helper is not { } connector || active is not { } operation ||
+            generation is not { } id || origin is not { } host) return;
+        var cancellation = operation.Token;
+        if (!connector.Alive) {
+            if (await Stop(manual: false) && retryOnReplacement && ++failures <= 3 && CanStart) {
+                using var wait = restartPending = new CancellationTokenSource();
+                Report("The Cloudflare helper exited. Restarting…");
+                try { await Task.Delay(TimeSpan.FromSeconds(failures * 2), wait.Token); }
+                catch (OperationCanceledException) { return; }
+                finally { if (ReferenceEquals(restartPending, wait)) restartPending = null; }
+                if (!suppressAuto && CanStart) await Start(resetFailures: false);
+            }
+            return;
+        }
+        if (Pipe.Instance != owner || ((!connector.Lost || Links == null) && Environment.TickCount64 < nextHealthCheck)) return;
+        monitoring = true;
+        try {
+            if (!connector.Lost && Links != null) {
+                try {
+                    var snapshot = await Pipe.Request(Mode, "status", cancellation: cancellation);
+                    await SharingProof.VerifyDiscovery(snapshot, host, Mode, id, cancellation);
+                    nextHealthCheck = Environment.TickCount64 + 5000;
+                    return;
+                } catch (Exception) when (!cancellation.IsCancellationRequested) { }
+            }
+            Report("Reconnecting. Public URLs are unavailable.");
+            await Pipe.Request(Mode, "suspend", Args(("generation", id)), cancellation);
+            var proof = await Pipe.Request(Mode, "recover", Args(("generation", id)), cancellation);
+            var links = await ProveAndCommit(Mode, id, host, connector, proof, cancellation);
+            RequireOwner(Mode, connector, cancellation);
+            connector.MarkVerified();
+            reconnectFailures = 0;
+            nextHealthCheck = Environment.TickCount64 + 5000;
+            Report("Online", links);
+        } catch (Exception error) {
+            if (!cancellation.IsCancellationRequested) {
+                nextHealthCheck = Environment.TickCount64 + Math.Min(++reconnectFailures * 3000, 30000);
+                Report("Public sharing is suspended. " + Message(error));
+            }
+        } finally { monitoring = false; }
+    }
+
+    internal Task<string> VerifyDomain(string account, string zone, string token, CancellationToken cancellation) =>
+        CloudflareAccount.Connect(account, zone, token).Domain(cancellation);
+
+    internal async Task Setup(string account, string zone, string token, string domain) {
+        if (!Available || InUse || Mode != Stable) return;
+        var provider = CloudflareAccount.Connect(account, zone, token);
+        var operation = active = new CancellationTokenSource();
+        var cancellation = operation.Token;
+        owner = Pipe.Instance;
+        providerBusy = true;
+        Report("Setting up Stable Link…");
+        try {
+            if (await provider.Domain(cancellation) != domain) throw new IOException("The verified domain changed. Review it again.");
+            cancellation.ThrowIfCancellationRequested();
+            PrepareStorage();
+            await CloudflareHelper.Install(Root, cancellation);
+            var existing = Reservation;
+            if (existing == null && File.Exists(ReservationFile)) throw new StableEndpointRecoveryException();
+            if (existing != null && (existing.Account != account || existing.Zone != zone || existing.Domain != domain))
+                throw new IOException("Resume setup with the account and zone already reserved on this installation.");
+            var (_, target) = await Prepare(Stable, cancellation);
+            await Pipe.Request(Stable, "stop", cancellation: cancellation);
+            if (existing != null && existing.Target != target) throw new StableEndpointRecoveryException();
+            var saved = existing ?? new(account, zone, domain, "switchboard-" + Guid.NewGuid().ToString("N"), target, null, NewAddress(domain));
+            cancellation.ThrowIfCancellationRequested();
+            Save(saved);
+            saved = saved with { Tunnel = saved.Tunnel ?? await provider.EnsureTunnel(saved.Name, cancellation) };
+            cancellation.ThrowIfCancellationRequested();
+            Save(saved);
+            await provider.Configure(saved, [saved.Current], CaFile, cancellation);
+            var record = await provider.EnsureRecord(saved, saved.Current, cancellation);
+            var connectorToken = await provider.Connector(saved.Tunnel, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            Credential(saved).SaveCredential(connectorToken);
+            Save(saved with { Current = saved.Current with { Record = record } });
+            Report("Ready to start");
+        } catch (Exception error) {
+            if (cancellation.IsCancellationRequested) return;
+            if (await Stop(manual: false)) Report(Message(error));
+        } finally {
+            providerBusy = false;
+            if (ReferenceEquals(active, operation)) {
+                active = null;
+                owner = null;
+                operation.Dispose();
+            }
+            manager.Notify();
+        }
+    }
+
+    internal async Task Regenerate(string? token) {
+        if (Mode == Instant) {
+            if (await Stop(manual: false)) await Start();
+            return;
+        }
+        if (!Available || Reservation is not { Tunnel: not null } saved || token == null || stopping || providerBusy ||
+            (InUse && (Links == null || helper == null || monitoring))) return;
+        var wasOnline = Links;
+        var connector = helper;
+        var previousOrigin = origin;
+        var previousGeneration = generation;
+        var operation = active ??= new CancellationTokenSource();
+        var cancellation = operation.Token;
+        owner = Pipe.Instance;
+        monitoring = true;
+        providerBusy = true;
+        string? staged = null;
+        var commitSent = false;
+        var cutover = false;
+        Report("Checking the replacement address…");
+        try {
+            var api = CloudflareAccount.Connect(saved.Account, saved.Zone, token);
+            if (await api.Domain(cancellation) != saved.Domain) throw new IOException("Review the Cloudflare domain before changing this link.");
+            cancellation.ThrowIfCancellationRequested();
+            if (saved.Retired != null) {
+                await Cleanup(api, saved, cancellation);
+                Report(connector == null ? "Off" : "Online", wasOnline);
+                return;
+            }
+            var candidate = saved.Candidate ?? NewAddress(saved.Domain);
+            Save(saved = saved with { Candidate = candidate });
+            await api.Configure(saved, [saved.Current, candidate], CaFile, cancellation);
+            var record = await api.EnsureRecord(saved, candidate, cancellation);
+            candidate = candidate with { Record = record };
+            cancellation.ThrowIfCancellationRequested();
+            Save(saved = saved with { Candidate = candidate });
+            SharingLinks? replacement = null;
+            if (connector != null) {
+                var prepared = await Prepare(Stable, cancellation);
+                if (prepared.Target != saved.Target) throw new StableEndpointRecoveryException();
+                staged = prepared.Generation;
+                var host = "https://" + candidate.Host;
+                var proof = await Pipe.Request(Stable, "stage", Args(("generation", staged), ("origin", host)), cancellation);
+                replacement = await ProveAndCommit(Stable, staged, host, connector, proof, cancellation, () => {
+                    Save(saved = saved with { PendingCutover = true });
+                    commitSent = true;
+                });
+                generation = staged;
+                origin = host;
+            }
+            cancellation.ThrowIfCancellationRequested();
+            Save(saved = saved with { Current = candidate, Candidate = null, Retired = saved.Current, PendingCutover = false });
+            cutover = true;
+            Report("New address reserved. Update bookmarks and client settings.", replacement);
+            try { await Cleanup(api, saved, cancellation); }
+            catch (Exception) when (!cancellation.IsCancellationRequested) {
+                Report("The previous address is blocked. Cloudflare cleanup is pending.", replacement);
+            }
+        } catch (Exception error) {
+            if (cancellation.IsCancellationRequested) return;
+            if (commitSent && !cutover) {
+                // Commit may already have retired the previous public generation.
+                await Stop(manual: false);
+                Report("The link is unavailable. Retry Regenerate to resume the saved replacement.");
+            } else if (!cutover) {
+                if (staged != null) {
+                    try { await Pipe.Request(Stable, "revoke", Args(("generation", staged)), cancellation); }
+                    catch (Exception) { await Stop(manual: false); wasOnline = null; }
+                }
+                if (wasOnline != null && previousOrigin != null && previousGeneration != null) {
+                    try {
+                        var status = await Pipe.Request(Stable, "status", cancellation: cancellation);
+                        wasOnline = await SharingProof.VerifyDiscovery(status, previousOrigin, Stable, previousGeneration, cancellation);
+                    } catch (Exception) { await Stop(manual: false); wasOnline = null; }
+                }
+                if (!cancellation.IsCancellationRequested) Report(Message(error), wasOnline);
+            }
+        } finally {
+            monitoring = false;
+            providerBusy = false;
+            if (helper == null && ReferenceEquals(active, operation)) {
+                active = null;
+                owner = null;
+                operation.Dispose();
+            }
+            manager.Notify();
+        }
+    }
+
+    private async Task Cleanup(CloudflareAccount api, StableReservation saved, CancellationToken cancellation) {
+        if (saved.Retired == null) return;
+        await api.Configure(saved, [saved.Current], CaFile, cancellation);
+        await api.DeleteRecord(saved, saved.Retired, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        Save(saved with { Retired = null });
+    }
+
+    private async Task<SharingLinks> StageAndCommit(string mode, string id, string host, CloudflareHelper connector, CancellationToken cancellation) {
+        var proof = await Pipe.Request(mode, "stage", Args(("generation", id), ("origin", host)), cancellation);
+        return await ProveAndCommit(mode, id, host, connector, proof, cancellation);
+    }
+
+    private async Task<SharingLinks> ProveAndCommit(string mode, string id, string host, CloudflareHelper connector,
+        JsonElement staged, CancellationToken cancellation, Action? committing = null) {
+        var proof = await SharingProof.Attest(staged, host, id, cancellation);
+        RequireOwner(mode, connector, cancellation);
+        committing?.Invoke();
+        var status = await Pipe.Request(mode, "commit", Args(("generation", id), ("proof", proof)), cancellation);
+        var verified = await SharingProof.VerifyDiscovery(status, host, mode, id, cancellation);
+        RequireOwner(mode, connector, cancellation);
+        return verified;
+    }
+
+    private void RequireOwner(string mode, CloudflareHelper connector, CancellationToken cancellation) {
+        cancellation.ThrowIfCancellationRequested();
+        if (owner != Pipe.Instance || !ReferenceEquals(helper, connector) || Mode != mode || !connector.Alive)
+            throw new IOException("The Cloudflare helper or Switchboard runtime changed during verification.");
+    }
+
+    private void RememberInstant(string host) {
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(host)));
+        var file = Path.Combine(Root, "used-instant.txt");
+        var previous = File.Exists(file) ? File.ReadAllLines(file) : [];
+        if (previous.Contains(digest, StringComparer.Ordinal)) throw new IOException("Cloudflare reused a previously seen Instant Link. Start again for a new address.");
+        Settings.Atomic(file, string.Join("\n", previous.Append(digest)) + "\n");
+    }
+
+    private static bool ValidReservation(StableReservation? value) {
+        if (value is not { Domain.Length: > 0, Name.Length: > 12, Current: not null } ||
+            !CloudflareAccount.Id(value.Account) || !CloudflareAccount.Id(value.Zone) ||
+            !value.Name.StartsWith("switchboard-", StringComparison.Ordinal) ||
+            !Guid.TryParseExact(value.Name[12..], "N", out _) ||
+            (value.Tunnel != null && !Guid.TryParseExact(value.Tunnel, "D", out _)) ||
+            (value.PendingCutover && value.Candidate?.Record == null) ||
+            !Uri.TryCreate(value.Target, UriKind.Absolute, out var url) || url.Port <= 0 ||
+            value.Target != "https://127.0.0.1:" + url.Port)
+            return false;
+        var entries = new[] { value.Current, value.Candidate, value.Retired }.OfType<StableAddress>().ToArray();
+        return entries.Select(entry => entry.Host).Distinct(StringComparer.Ordinal).Count() == entries.Length &&
+            entries.All(entry => entry.Host != null && entry.Host.EndsWith("." + value.Domain, StringComparison.Ordinal) &&
+                System.Text.RegularExpressions.Regex.IsMatch(entry.Host, @"^switchboard-[a-f0-9]{16}\.[a-z0-9.-]+\z") &&
+                (entry.Record == null || CloudflareAccount.Id(entry.Record)));
+    }
+
+    private void Save(StableReservation value) => Settings.Atomic(ReservationFile, JsonSerializer.Serialize(value));
+    private static StableAddress NewAddress(string domain) => new("switchboard-" + Guid.NewGuid().ToString("N")[..16] + "." + domain);
+    private static GithubTokenStore Credential(StableReservation saved) => new("Switchboard/CloudflareConnector/" + saved.Name);
+    private static Dictionary<string, string> Args(params (string Name, string Value)[] values) =>
+        values.ToDictionary(value => value.Name, value => value.Value);
+
+    private static string Message(Exception error) => error switch {
+        StableEndpointRecoveryException => "Stable Link needs local recovery of its saved endpoint and TLS identity.",
+        TimeoutException => "The public sharing request timed out.",
+        System.Net.Http.HttpRequestException => "The public HTTPS or Cloudflare request failed. Check connectivity and retry.",
+        IOException => error.Message,
+        _ => "Public sharing could not complete. Check the Cloudflare settings and retry."
+    };
+}

@@ -47,6 +47,8 @@ internal sealed class SharingPipe(Func<object, CancellationToken, Task> send) {
         return true;
     }
 
+    internal string? Instance => instance;
+
     internal bool Supports(string mode) => instance != null && modes.Contains(mode);
 
     internal bool AcceptResult(JsonElement message) {

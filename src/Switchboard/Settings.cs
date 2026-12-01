@@ -14,6 +14,9 @@ public sealed class Settings {
     public string Host { get; set; } = "127.0.0.1";
     public int Port { get; set; } = 8770;
     public string BrowserUrl { get; set; } = "http://127.0.0.1:8770";
+    public string SharingMode { get; set; } = "instant";
+    public bool InstantSharingAuto { get; set; }
+    public bool StableSharingAuto { get; set; }
     public bool StartServer { get; set; } = true;
     public bool Configured { get; set; }
     public string? RuntimePath { get; set; }
