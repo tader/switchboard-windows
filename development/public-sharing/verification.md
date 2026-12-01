@@ -9,14 +9,17 @@ compatible core and bridge. Older and mixed versions continue serving locally.
 Run the portable IPC, HTTPS and provider fixtures with
 `dotnet run --project tests/Sharing`. They exercise capability negotiation,
 Stop fencing and acknowledgement, startup and replacement-instance checks,
-proof and discovery failure, Cloudflare account/zone verification, remotely
+proof and discovery failure, acknowledged and unconfirmed recovery suspension in both
+modes, Cloudflare account/zone verification, remotely
 managed exact-host rules and owned DNS cleanup.
 
 On Windows, run
 `dotnet run --project tests/Smoke/Smoke.csproj -- --sharing`. The smoke checks
 cover the restored Stable identity, initial Public sharing controls at the
 minimum window size, containing heading and keyboard focus, and disabled
-Start/Copy with an unavailable runtime. The x64 check downloads and verifies
+Start/Copy with an unavailable runtime. They also check the read-only URL field,
+selection after a simulated clipboard failure and Cancel as the destructive
+dialog default. The x64 check downloads and verifies
 the pinned helper, executes only `--version`, and verifies rejection and
 cleanup after a bad digest. Windows CI runs these commands. Windows ARM64 keeps
 Public sharing unavailable until the x64 helper has been qualified under

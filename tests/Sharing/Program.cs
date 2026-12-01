@@ -117,6 +117,7 @@ using (var wrongIssuer = new HttpClient(new Fixture((request, _) => new(HttpStat
 
 Console.WriteLine("Sharing capability, priority Stop and HTTPS proof fixtures passed.");
 await ProviderChecks.Run();
+await RecoveryChecks.Run();
 
 sealed class Fixture(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> reply) : HttpMessageHandler {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {

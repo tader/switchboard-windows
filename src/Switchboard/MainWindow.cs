@@ -165,10 +165,13 @@ public sealed partial class MainWindow : Window {
             if (manager.CanCancelInstallation)
                 Button("Cancel Installation",()=>{manager.Installation?.Cancel();return Task.CompletedTask;},true,header);
             if (!forceBody && !manager.Busy && !manager.Running &&
-                Keyboard.FocusedElement is TextBox field && body.IsAncestorOf(field)) return;
+                Keyboard.FocusedElement is TextBox { IsReadOnly: false } field && body.IsAncestorOf(field)) return;
             if (!forceBody && Keyboard.FocusedElement is PasswordBox entry && body.IsAncestorOf(entry)) return;
             var sharingFocus = (Keyboard.FocusedElement as FrameworkElement) is { } focused && publicSharingPanel.IsAncestorOf(focused)
                 ? AutomationProperties.GetAutomationId(focused) : null;
+            var urlSelection = sharingFocus?.StartsWith("SharingUrl", StringComparison.Ordinal) == true && Keyboard.FocusedElement is TextBox urlField
+                ? (urlField.Text, urlField.SelectionStart, urlField.SelectionLength)
+                : ((string Text, int SelectionStart, int SelectionLength)?)null;
             body.Children.Clear();
             footer.Children.Clear();
             if(!advanced){
@@ -203,7 +206,11 @@ public sealed partial class MainWindow : Window {
                 VersionPinning();
                 Text("Maintenance",true);if(manager.UpdateState is "queued" or "preparing")Button("Cancel Server Update",manager.CancelServerUpdate,manager.Running);if(manager.UpdateState.Length>0)Text(manager.UpdateState);Button("Recover Server Lock…",()=>{if(System.Windows.MessageBox.Show(this,"Archive leftover lock metadata after checking exclusive ownership? Data stays in place.","Recover server lock",MessageBoxButton.OKCancel)==MessageBoxResult.OK)Maintenance.RecoverLock(manager.Settings);return Task.CompletedTask;},!manager.Running&&!manager.Busy);Button("Show Logs and Backups",()=>{manager.ShowLogs();return Task.CompletedTask;});Button("Reinstall Selected Release",manager.InstallAndStart,!manager.Busy);
             }
-            if (!string.IsNullOrEmpty(sharingFocus) && !advanced) RestoreSharingFocus(sharingFocus);
+            if (!string.IsNullOrEmpty(sharingFocus) && !advanced) {
+                RestoreSharingFocus(sharingFocus);
+                if (urlSelection is { } selection && Keyboard.FocusedElement is TextBox url && url.Text == selection.Text)
+                    url.Select(selection.SelectionStart, selection.SelectionLength);
+            }
 
         });
     }

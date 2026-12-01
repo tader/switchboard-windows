@@ -268,18 +268,26 @@ internal sealed class PublicSharing(Manager manager) {
                 } catch (Exception) when (!cancellation.IsCancellationRequested) { }
             }
             Report("Reconnecting. Public URLs are unavailable.");
-            await Pipe.Request(Mode, "suspend", Args(("generation", id)), cancellation);
-            var proof = await Pipe.Request(Mode, "recover", Args(("generation", id)), cancellation);
-            var links = await ProveAndCommit(Mode, id, host, connector, proof, cancellation);
-            RequireOwner(Mode, connector, cancellation);
+            var outcome = await SharingRecovery.Run(Pipe, Mode, id,
+                (proof, committing) => ProveAndCommit(Mode, id, host, connector, proof, cancellation, committing), cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (outcome.Links == null) {
+                nextHealthCheck = Environment.TickCount64 + Math.Min(++reconnectFailures * 3000, 30000);
+                var state = outcome.SuspensionConfirmed
+                    ? "Public sharing is suspended."
+                    : "Couldn’t confirm public sharing stopped. Public URLs are hidden. Use Stop sharing to retry.";
+                Report(state + " " + Message(outcome.Failure!));
+                return;
+            }
             connector.MarkVerified();
             reconnectFailures = 0;
             nextHealthCheck = Environment.TickCount64 + 5000;
-            Report("Online", links);
-        } catch (Exception error) {
+            Report("Online", outcome.Links);
+        } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception error) {
             if (!cancellation.IsCancellationRequested) {
                 nextHealthCheck = Environment.TickCount64 + Math.Min(++reconnectFailures * 3000, 30000);
-                Report("Public sharing is suspended. " + Message(error));
+                Report("Couldn’t confirm public sharing stopped. Public URLs are hidden. Use Stop sharing to retry. " + Message(error));
             }
         } finally { monitoring = false; }
     }

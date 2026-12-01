@@ -87,7 +87,7 @@ public sealed partial class MainWindow {
                     var consequence = instant
                         ? "Your Instant Link will expire. If you switch back later, you’ll get a new URL."
                         : "Your Stable Link address stays reserved. It is offline until you switch back and start it.";
-                    if (!ConfirmSharing("Change link type", "Switching stops sharing and disconnects active users. Update Web UI bookmarks, API base URLs, MCP client settings and any provider callback URLs that use the old address.\n\n" + consequence, "Stop and switch")) return;
+                    if (!ConfirmSharing("Change link type", "Switching stops sharing and disconnects active users. Update Web UI bookmarks, API base URLs, MCP client settings and any provider callback URLs that use the old address.\n\n" + consequence, "Stop and switch", safeDefault: true)) return;
                     if (!ChooseSwitchAutostart(next, out var clear)) return;
                     if (await sharing.Stop()) {
                         sharingNotice = null;
@@ -107,7 +107,7 @@ public sealed partial class MainWindow {
             var pendingCleanup = !instant && sharing.Reservation?.Retired != null;
             AddAction("SharingRegenerate", pendingCleanup ? "Retry Cloudflare cleanup…" : "Regenerate…", async () => {
                 if (!pendingCleanup && !ConfirmSharing("Regenerate link",
-                    "Replacing this address retires the previous URL. Update Web UI bookmarks, API base URLs, MCP client settings and provider callback URLs that use it.", "Regenerate")) return;
+                    "Replacing this address retires the previous URL. Update Web UI bookmarks, API base URLs, MCP client settings and provider callback URLs that use it.", "Regenerate", safeDefault: true)) return;
                 if (instant) await sharing.Regenerate(null);
                 else if (ReadSharingToken(pendingCleanup ? "Retry Cloudflare cleanup" : "Regenerate Stable Link") is { } token)
                     await sharing.Regenerate(token);
@@ -158,15 +158,44 @@ public sealed partial class MainWindow {
             Register(Button(label, command, enabled, panel), id);
 
         void AddUrl(string label, string value, Func<SharingLinks, string> current) {
-            SharingText(label, panel);
-            SharingText(value, panel);
-            AddAction("SharingCopy" + label, "Copy " + label, () => {
-                if (sharing.Links is { } verified && current(verified) == value) {
-                    System.Windows.Clipboard.SetText(value);
-                    sharingNotice = label + " URL copied.";
-                }
-                return Task.CompletedTask;
-            }, true);
+            var caption = SharingText(label, panel);
+            var field = CreateSharingUrl(value, caption);
+            Register(field, "SharingUrl" + label);
+            panel.Children.Add(field);
+            var copy = new System.Windows.Controls.Button {
+                Content = "Copy " + label, Margin = new Thickness(0,4,0,8),
+                Padding = new Thickness(12,6,12,6), HorizontalAlignment = System.Windows.HorizontalAlignment.Left
+            };
+            Register(copy, "SharingCopy" + label);
+            panel.Children.Add(copy);
+            var feedback = SharingText("", panel);
+            feedback.Visibility = Visibility.Collapsed;
+            AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
+            copy.Click += (_, _) => {
+                if (sharing.Links is not { } verified || current(verified) != value) return;
+                var copied = TryCopySharingUrl(field, System.Windows.Clipboard.SetText);
+                feedback.Text = copied ? label + " URL copied."
+                    : "Couldn’t copy the URL. The full URL is selected. Press Ctrl+C to copy it manually.";
+                feedback.Visibility = Visibility.Visible;
+                Announce(feedback);
+            };
+        }
+    }
+
+    internal static TextBox CreateSharingUrl(string value, TextBlock caption) {
+        var field = new TextBox { Text = value, IsReadOnly = true, TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLabeledBy(field, caption);
+        return field;
+    }
+
+    internal static bool TryCopySharingUrl(TextBox field, Action<string> copy) {
+        try {
+            copy(field.Text);
+            return true;
+        } catch (System.Runtime.InteropServices.ExternalException) {
+            field.Focus();
+            field.SelectAll();
+            return false;
         }
     }
 
@@ -183,7 +212,7 @@ public sealed partial class MainWindow {
         var hasAuto = mode == "instant" ? manager.Settings.InstantSharingAuto : manager.Settings.StableSharingAuto;
         if (!hasAuto) return true;
         var choice = MessageBox.Show(this, "Automatic start is saved for this link type and takes effect the next time you open Switchboard. Keep this preference?",
-            "Change link type", MessageBoxButton.YesNoCancel);
+            "Change link type", MessageBoxButton.YesNoCancel, MessageBoxImage.None, MessageBoxResult.Cancel);
         clear = choice == MessageBoxResult.No;
         return choice != MessageBoxResult.Cancel;
     }
@@ -210,21 +239,33 @@ public sealed partial class MainWindow {
         return (dialog, content);
     }
 
-    private static void AddDialogButtons(Panel panel, Window dialog, string label, RoutedEventHandler action) {
+    internal static void AddDialogButtons(Panel panel, Window dialog, string label, RoutedEventHandler action, bool safeDefault = false) {
         var buttons = new WrapPanel { Margin = new Thickness(0,12,0,0) };
-        var confirm = new System.Windows.Controls.Button { Content = label, IsDefault = true, Padding = new Thickness(12,6,12,6), Margin = new Thickness(0,0,8,0) };
-        var cancel = new System.Windows.Controls.Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(12,6,12,6) };
+        var confirm = new System.Windows.Controls.Button { Content = label, IsDefault = !safeDefault, Padding = new Thickness(12,6,12,6), Margin = new Thickness(0,0,8,0) };
+        var cancel = new System.Windows.Controls.Button { Content = "Cancel", IsCancel = true, IsDefault = safeDefault, Padding = new Thickness(12,6,12,6) };
         confirm.Click += action;
-        buttons.Children.Add(confirm);
-        buttons.Children.Add(cancel);
+        if (safeDefault) {
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(confirm);
+            dialog.Loaded += (_, _) => {
+                System.Windows.Input.FocusManager.SetFocusedElement(dialog, cancel);
+                cancel.Focus();
+            };
+        } else {
+            buttons.Children.Add(confirm);
+            buttons.Children.Add(cancel);
+        }
         panel.Children.Add(buttons);
     }
 
-    private bool ConfirmSharing(string title, string message, string action) {
+    private bool ConfirmSharing(string title, string message, string action, bool safeDefault = false) {
         var (dialog, panel) = SharingDialog(title);
         SharingText(message, panel);
-        AddDialogButtons(panel, dialog, action, (_, _) => dialog.DialogResult = true);
-        return dialog.ShowDialog() == true;
+        AddDialogButtons(panel, dialog, action, (_, _) => dialog.DialogResult = true, safeDefault);
+        var invoker = System.Windows.Input.Keyboard.FocusedElement as FrameworkElement;
+        var id = invoker != null ? AutomationProperties.GetAutomationId(invoker) : null;
+        try { return dialog.ShowDialog() == true; }
+        finally { if (!string.IsNullOrEmpty(id)) RestoreSharingFocus(id); }
     }
 
     private PasswordBox TokenEntry(Panel panel) {

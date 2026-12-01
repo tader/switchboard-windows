@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="../../src/Switchboard/SharingPipe.cs" Link="SharingPipe.cs" />
     <Compile Include="../../src/Switchboard/CloudflareAccount.cs" Link="CloudflareAccount.cs" />
+    <Compile Include="../../src/Switchboard/SharingRecovery.cs" Link="SharingRecovery.cs" />
     <Compile Include="../../src/Switchboard/SharingProof.cs" Link="SharingProof.cs" />
   </ItemGroup>
 </Project>

@@ -46,6 +46,20 @@ internal static class SharingChecks {
             Require(!start.IsEnabled && !content.Any(element => AutomationProperties.GetAutomationId(element).StartsWith("SharingCopy")),
                 "An unsupported local runtime exposed Start or Copy.");
             Require(!prefs.InstantSharingAuto && !prefs.StableSharingAuto, "Public sharing autostart should default Off.");
+            var label = new TextBlock { Text = "MCP endpoint" };
+            const string address = "https://switchboard-fixture.example.test/mcp";
+            var url = MainWindow.CreateSharingUrl(address, label);
+            Require(url.IsReadOnly && url.Text == address && AutomationProperties.GetLabeledBy(url) == label,
+                "The full URL is not available in a labeled read-only field.");
+            Require(!MainWindow.TryCopySharingUrl(url, _ => throw new System.Runtime.InteropServices.ExternalException()) &&
+                url.SelectedText == address, "Clipboard failure did not leave the full URL selected.");
+            var dialog = new Window();
+            var dialogContent = new StackPanel();
+            MainWindow.AddDialogButtons(dialogContent, dialog, "Regenerate", (_, _) => { }, safeDefault: true);
+            var actions = (WrapPanel)dialogContent.Children[0];
+            var cancel = (Button)actions.Children[0];
+            var proceed = (Button)actions.Children[1];
+            Require(cancel.IsCancel && cancel.IsDefault && !proceed.IsDefault, "The destructive default action was not Cancel.");
             window.Hide();
 
             if (CloudflareHelper.Supported) {
