@@ -69,7 +69,7 @@ def main(root, rid):
             if self.path.endswith(".nupkg") and stall_package:
                 package_requested.set()
                 release_request.wait(90)
-                self.send_error(503, "Interrupted transfer fixture")
+                self.close_connection = True
                 return
             super().do_GET()
 
@@ -106,6 +106,7 @@ def main(root, rid):
     shutil.copyfile(shutil.which("node"), runtime / "bin" / "node.exe")
     shutil.copyfile(Path(__file__).with_name("installed-upgrade-supervisor.ts"),
                     runtime / "updater" / "desktop.ts")
+    (app_root / "Data").mkdir()
     (app_root / "settings.json").write_text(json.dumps({
         "Configured": True, "StartServer": True, "AutomaticAppChecks": True, "RuntimePath": str(runtime)
     }), encoding="utf-8")
@@ -164,6 +165,7 @@ def main(root, rid):
         assert sweep["transfers"] == [], sweep
         print("Restart after both writers exited staging: []", flush=True)
 
+        wait_for("the fixture supervisor to become ready", lambda: phase("runtime-ready", versions[0], after))
         authentic = next((root / versions[1]).glob("*-full.nupkg"))
         cached = install / "packages" / authentic.name
         shutil.copyfile(authentic, cached)

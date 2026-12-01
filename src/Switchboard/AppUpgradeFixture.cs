@@ -7,6 +7,7 @@ using System.Text.Json;
 namespace Switchboard;
 
 internal static class AppUpgradeFixture {
+    private static readonly object eventLogLock = new();
     internal static string Feed {
         get {
             var port = ushort.Parse(File.ReadAllText(Path.Combine(Settings.Root, "feed-port")));
@@ -40,7 +41,7 @@ internal static class AppUpgradeFixture {
             error,
             runtimeRunning,
         };
-        File.AppendAllText(Path.Combine(root, "events.jsonl"), JsonSerializer.Serialize(entry) + Environment.NewLine);
+        lock (eventLogLock) File.AppendAllText(Path.Combine(root, "events.jsonl"), JsonSerializer.Serialize(entry) + Environment.NewLine);
     }
 }
 #endif

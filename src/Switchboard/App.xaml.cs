@@ -65,6 +65,14 @@ public partial class App : System.Windows.Application {
         });
         tray.Update(manager.ServerStatus,manager.Attention);
         if (!manager.Settings.Configured || Maintenance.PendingRelocation(manager.Settings)!=null || e.Args.Contains("--show-settings")) ShowSettings();
+#if APP_UPGRADE_FIXTURE
+        void RecordRuntimeReady() {
+            if (!manager.ServerStarted) return;
+            manager.Changed -= RecordRuntimeReady;
+            AppUpgradeFixture.Record("runtime-ready");
+        }
+        manager.Changed += RecordRuntimeReady;
+#endif
         if (manager.Settings.Configured && manager.Settings.StartServer) _ = manager.Start();
     }
     private Task StartFromTray() => settings?.StartServer() ?? manager!.Start();
