@@ -17,6 +17,10 @@ public partial class App : System.Windows.Application {
         var pipeName="Switchboard-activate-"+System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
         if (!first) {try{using var pipe=new System.IO.Pipes.NamedPipeClientStream(".",pipeName,System.IO.Pipes.PipeDirection.Out);pipe.Connect(2000);pipe.Write(System.Text.Encoding.UTF8.GetBytes("show-settings"));}catch(System.IO.IOException){}catch(TimeoutException){}Shutdown();return;}
 
+#if APP_UPGRADE_FIXTURE
+        AppUpgradeFixture.Record("launch");
+        updateTimer.Interval = TimeSpan.FromSeconds(3);
+#endif
         _ = Task.Run(() => AppUpdateTransfer.Reclaim(Settings.Root));
         try { manager = new Manager(); } catch(Exception error) {System.Windows.MessageBox.Show(error.Message,"Switchboard needs attention");Shutdown();return;}
         async Task CheckUpdates() { if (manager.Settings.AutomaticAppChecks) { settings ??= new MainWindow(manager); await AppUpdates.Check(settings, manager, true); } }

@@ -28,7 +28,11 @@ public static class AppUpdates {
             var keyStream = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/Assets/update-public-key.pem"));
             if (keyStream == null) { if (!automatic) System.Windows.MessageBox.Show(owner,"App updates are not configured for this development build.","Windows app updates"); return; }
             var channel = "win-" + (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64");
+#if APP_UPGRADE_FIXTURE
+            var prefix = AppUpgradeFixture.Feed;
+#else
             var prefix = "https://github.com/tader/switchboard-windows/releases/latest/download/";
+#endif
             var feed = await client.GetByteArrayAsync(prefix + "releases." + channel + ".json");
             var signature = await client.GetByteArrayAsync(prefix + "releases." + channel + ".json.sig");
             using var reader = new StreamReader(keyStream.Stream);
@@ -43,8 +47,10 @@ public static class AppUpdates {
             else if (update == null && !automatic)
                 System.Windows.MessageBox.Show(owner,"The Windows app is up to date.","Windows app updates");
             if (update == null) return;
+#if !APP_UPGRADE_FIXTURE
             if(automatic){owner.Show();owner.Activate();}
             if (System.Windows.MessageBox.Show(owner,"Download and install the Windows app update? Switchboard will stop safely and the app will reopen.","Windows app update",MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+#endif
             var assets = JsonDocument.Parse(feed).RootElement.GetProperty("Assets").EnumerateArray().Where(a=>a.GetProperty("Type").GetString()=="Full").ToArray();
             if (assets.Length != 1) throw new Exception("Unexpected update feed contents.");
             var asset = assets[0]; var file = asset.GetProperty("FileName").GetString()!;
@@ -57,8 +63,16 @@ public static class AppUpdates {
             transfer.Dispose();
             transfer = null;
             if (!await manager.Stop()) return;
+#if APP_UPGRADE_FIXTURE
+            AppUpgradeFixture.Record("apply");
+#endif
             updater.ApplyUpdatesAndRestart(update);
-        } catch (Exception e) { if (!automatic) System.Windows.MessageBox.Show(owner,e.Message,"Windows app update unavailable"); }
+        } catch (Exception e) {
+#if APP_UPGRADE_FIXTURE
+            AppUpgradeFixture.Record("error", e.ToString());
+#endif
+            if (!automatic) System.Windows.MessageBox.Show(owner,e.Message,"Windows app update unavailable");
+        }
         finally { transfer?.Dispose(); busy = false; }
     }
 }

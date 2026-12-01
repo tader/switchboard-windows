@@ -4,7 +4,11 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 namespace Switchboard;
 public sealed class Settings {
+#if APP_UPGRADE_FIXTURE
+    public static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Switchboard.AppUpgradeFixture");
+#else
     public static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Switchboard");
+#endif
     public string DataPath { get; set; } = Path.Combine(Root, "Data");
     public string StatePath { get; set; } = Path.Combine(Root, "Updater");
     public string Host { get; set; } = "127.0.0.1";
