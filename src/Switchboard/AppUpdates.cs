@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Velopack;
+using Velopack.Locators;
 namespace Switchboard;
 public static class AppUpdates {
     private static readonly HttpClient client = new() { Timeout = TimeSpan.FromMinutes(10) };
@@ -54,14 +55,28 @@ public static class AppUpdates {
             var assets = JsonDocument.Parse(feed).RootElement.GetProperty("Assets").EnumerateArray().Where(a=>a.GetProperty("Type").GetString()=="Full").ToArray();
             if (assets.Length != 1) throw new Exception("Unexpected update feed contents.");
             var asset = assets[0]; var file = asset.GetProperty("FileName").GetString()!;
-            if (Path.GetFileName(file)!=file || !file.EndsWith(".nupkg",StringComparison.OrdinalIgnoreCase)) throw new Exception("Unsafe update package name.");
+            if (Path.GetFileName(file)!=file || file.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || !file.EndsWith(".nupkg",StringComparison.OrdinalIgnoreCase)) throw new Exception("Unsafe update package name.");
+            if (!string.Equals(update.TargetFullRelease.FileName, file, StringComparison.Ordinal))
+                throw new IOException("Velopack selected a package outside the signed feed.");
+            var size = asset.GetProperty("Size").GetInt64();
+            var sha256 = asset.GetProperty("SHA256").GetString();
             var bytes = await client.GetByteArrayAsync(prefix + Uri.EscapeDataString(file));
-            if (bytes.LongLength != asset.GetProperty("Size").GetInt64() || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(asset.GetProperty("SHA256").GetString(),StringComparison.OrdinalIgnoreCase)) throw new Exception("The app update package failed verification.");
+            if (bytes.LongLength != size || !Convert.ToHexString(SHA256.HashData(bytes)).Equals(sha256,StringComparison.OrdinalIgnoreCase)) throw new Exception("The app update package failed verification.");
             await File.WriteAllBytesAsync(Path.Combine(temporary,file),bytes);
             await updater.DownloadUpdatesAsync(update);
+            // Velopack also returns successfully when a package already exists at this path.
+            // Keep the verified file open without write or delete sharing through handoff.
+            var packages = VelopackLocator.Current.PackagesDir ?? throw new IOException("Velopack's package directory is unavailable.");
+            using var package = File.OpenRead(Path.Combine(packages, file));
+            if (package.Length != size ||
+                !Convert.ToHexString(await SHA256.HashDataAsync(package)).Equals(sha256, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The local Velopack package failed verification.");
             // Velopack now owns its local package. ApplyUpdatesAndRestart exits the process.
             transfer.Dispose();
             transfer = null;
+#if APP_UPGRADE_FIXTURE
+            AppUpgradeFixture.Record("stop-runtime");
+#endif
             if (!await manager.Stop()) return;
 #if APP_UPGRADE_FIXTURE
             AppUpgradeFixture.Record("apply");
@@ -69,7 +84,7 @@ public static class AppUpdates {
             updater.ApplyUpdatesAndRestart(update);
         } catch (Exception e) {
 #if APP_UPGRADE_FIXTURE
-            AppUpgradeFixture.Record("error", e.ToString());
+            AppUpgradeFixture.Record("error", e.ToString(), manager.Running);
 #endif
             if (!automatic) System.Windows.MessageBox.Show(owner,e.Message,"Windows app update unavailable");
         }

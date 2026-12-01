@@ -1,5 +1,7 @@
 #if APP_UPGRADE_FIXTURE
+using System.Diagnostics;
 using System.IO;
+using System.Security.Principal;
 using System.Text.Json;
 
 namespace Switchboard;
@@ -12,8 +14,18 @@ internal static class AppUpgradeFixture {
         }
     }
 
-    internal static void Record(string phase, string? error = null) {
-        var staging = Path.Combine(Settings.Root, "UpdateDownloads");
+    internal static void StartLegacyTransfer(string root) {
+        var staging = Path.Combine(root, "UpdateDownloads", Guid.NewGuid().ToString());
+        Settings.PrivateFolder(staging);
+        File.WriteAllText(Path.Combine(staging, "partial.nupkg"), "legacy transfer without a directory handle");
+        Record("legacy-transfer", root: root);
+    }
+
+    internal static void Record(string phase, string? error = null, bool? runtimeRunning = null, string? root = null) {
+        root ??= Settings.Root;
+        var staging = Path.Combine(root, "UpdateDownloads");
+        using var process = Process.GetCurrentProcess();
+        using var identity = WindowsIdentity.GetCurrent();
         var transfers = Directory.Exists(staging)
             ? Directory.GetFileSystemEntries(staging).Select(Path.GetFileName).Order().ToArray()
             : [];
@@ -21,11 +33,14 @@ internal static class AppUpgradeFixture {
             phase,
             version = typeof(App).Assembly.GetName().Version!.ToString(3),
             pid = Environment.ProcessId,
+            session = process.SessionId,
+            userSid = identity.User!.Value,
             executable = Environment.ProcessPath,
             transfers,
             error,
+            runtimeRunning,
         };
-        File.AppendAllText(Path.Combine(Settings.Root, "events.jsonl"), JsonSerializer.Serialize(entry) + Environment.NewLine);
+        File.AppendAllText(Path.Combine(root, "events.jsonl"), JsonSerializer.Serialize(entry) + Environment.NewLine);
     }
 }
 #endif

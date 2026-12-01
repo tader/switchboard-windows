@@ -41,12 +41,21 @@ internal sealed class AppUpdateTransfer : IDisposable {
             using var parent = WindowsRetentionTree.Pin(appRoot);
             using var root = parent.ChildDirectory(DirectoryName, optional: true);
             if (root == null) return;
-            foreach (var name in root.Names()) {
+            var candidates = root.Names();
+            // The v0.4.2 app does not pin transfers and its single-instance mutex is
+            // session-local. A legacy process might still own any enumerated candidate.
+            var peers = Process.GetProcessesByName("Switchboard");
+            try {
+                if (peers.Any(process => process.Id != Environment.ProcessId)) return;
+            } finally {
+                foreach (var process in peers) process.Dispose();
+            }
+            foreach (var name in candidates) {
                 if (Guid.TryParseExact(name, "D", out _)) Remove(root, name);
             }
         } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
             // The staging root has never been created.
-        } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
+        } catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException) {
             Trace.TraceWarning("App update staging cleanup deferred: {0}", error.Message);
         }
     }

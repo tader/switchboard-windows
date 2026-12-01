@@ -4,9 +4,12 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import struct
 import threading
 import time
+import zipfile
 
 
 def run(*command):
@@ -82,7 +85,7 @@ def main(root, rid):
 
     def phase(name, version, after=0):
         for event in events()[after:]:
-            if event["phase"] == "error":
+            if event["phase"] == "error" and name != "error":
                 raise RuntimeError(event["error"])
             if event["phase"] == name and event["version"] == version:
                 return event
@@ -97,9 +100,18 @@ def main(root, rid):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Feed)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     (app_root / "feed-port").write_text(str(server.server_port), encoding="ascii")
+    runtime = root / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "updater").mkdir()
+    shutil.copyfile(shutil.which("node"), runtime / "bin" / "node.exe")
+    shutil.copyfile(Path(__file__).with_name("installed-upgrade-supervisor.ts"),
+                    runtime / "updater" / "desktop.ts")
     (app_root / "settings.json").write_text(json.dumps({
-        "Configured": True, "StartServer": False, "AutomaticAppChecks": True
+        "Configured": True, "StartServer": True, "AutomaticAppChecks": True, "RuntimePath": str(runtime)
     }), encoding="utf-8")
+    legacy_task = "SwitchboardAppUpgradeLegacyFixture"
+    os.environ["APP_UPGRADE_FIXTURE_EXE"] = str(executable)
+    os.environ["APP_UPGRADE_FIXTURE_DATA"] = str(app_root)
     setup = next((root / target).glob("*Setup.exe"))
     try:
         run(setup, "--silent", "--installto", install, "--log", root / "setup.log")
@@ -118,17 +130,66 @@ def main(root, rid):
         assert len(abandoned) == 1, abandoned
         assert (staging / abandoned[0] / f"releases.{rid}.json").is_file()
         print(f"Interrupted {versions[0]} -> {versions[1]} staging: {abandoned}", flush=True)
+        run("pwsh", "-NoProfile", "-Command", f"""
+          $ErrorActionPreference = 'Stop'
+          $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType S4U
+          $argument = '--legacy-transfer-fixture "' + $env:APP_UPGRADE_FIXTURE_DATA + '"'
+          $action = New-ScheduledTaskAction -Execute $env:APP_UPGRADE_FIXTURE_EXE -Argument $argument
+          Register-ScheduledTask -TaskName '{legacy_task}' -Action $action -Principal $principal | Out-Null
+          Start-ScheduledTask -TaskName '{legacy_task}'
+        """)
+        legacy = wait_for("legacy-format transfer", lambda: phase("legacy-transfer", versions[0]))
+        assert legacy["userSid"] == current["userSid"] and legacy["session"] != current["session"], (legacy, current)
+        legacy_entries = legacy["transfers"]
+        assert len(legacy_entries) == 2 and set(abandoned) < set(legacy_entries), legacy
         stop(current)
-        assert inventory() == abandoned
+        assert inventory() == legacy_entries
         target = versions[0]
         stall_package = False
         release_request.set()
         after = len(events())
         subprocess.Popen([executable])
+        current = wait_for("launch alongside the legacy writer", lambda: phase("launch", versions[0], after))
+        sweep = wait_for("startup sweep alongside the legacy writer",
+                         lambda: phase("startup-sweep", versions[0], after))
+        assert sweep["transfers"] == legacy_entries, sweep
+        print(f"Launch alongside legacy writer preserved: {legacy_entries}", flush=True)
+        stop(legacy)
+        stop(current)
+        after = len(events())
+        subprocess.Popen([executable])
         current = wait_for("restart after interruption", lambda: phase("launch", versions[0], after))
-        assert current["transfers"] == abandoned, current
-        wait_for("startup reclamation", lambda: not inventory())
-        print("Restart after interruption staging: []", flush=True)
+        assert current["transfers"] == legacy_entries, current
+        sweep = wait_for("startup reclamation", lambda: phase("startup-sweep", versions[0], after))
+        assert sweep["transfers"] == [], sweep
+        print("Restart after both writers exited staging: []", flush=True)
+
+        authentic = next((root / versions[1]).glob("*-full.nupkg"))
+        cached = install / "packages" / authentic.name
+        shutil.copyfile(authentic, cached)
+        with zipfile.ZipFile(cached) as archive:
+            binary = next(entry for entry in archive.infolist() if entry.filename.endswith("/Switchboard.exe"))
+        with cached.open("r+b") as package:
+            package.seek(binary.header_offset + 26)
+            name_length, extra_length = struct.unpack("<HH", package.read(4))
+            offset = binary.header_offset + 30 + name_length + extra_length + binary.compress_size // 2
+            package.seek(offset)
+            original = package.read(1)
+            package.seek(offset)
+            package.write(bytes([original[0] ^ 1]))
+        assert cached.stat().st_size == authentic.stat().st_size
+        after = len(events())
+        target = versions[1]
+        rejected = wait_for("rejection of the same-size cached package",
+                            lambda: phase("error", versions[0], after))
+        target = versions[0]
+        assert "The local Velopack package failed verification." in rejected["error"], rejected
+        assert rejected["pid"] == current["pid"] and rejected["runtimeRunning"], rejected
+        assert all(e["phase"] not in ("stop-runtime", "apply") for e in events()[after:])
+        print("Same-size corrupt cache rejected with the supervisor still running.", flush=True)
+        wait_for("failed transfer cleanup", lambda: not inventory())
+        shutil.copyfile(authentic, cached)
+        print(f"Seeded matching Velopack cache: {cached.name}", flush=True)
 
         for previous, version in zip(versions, versions[1:]):
             after = len(events())
@@ -143,6 +204,7 @@ def main(root, rid):
     finally:
         release_request.set()
         server.shutdown()
+        subprocess.run(["schtasks", "/Delete", "/TN", legacy_task, "/F"], capture_output=True, timeout=15)
         if events_file.exists():
             evidence = events_file.read_text(encoding="utf-8")
             (root / "events.jsonl").write_text(evidence, encoding="utf-8")
