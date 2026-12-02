@@ -19,10 +19,10 @@ internal sealed record SharingProcess(int Pid, long Created) {
 
     internal bool Exited() {
         if (!Complete) throw new IOException("The recorded process identity is incomplete.");
-        try {
-            using var process = Process.GetProcessById(Pid);
-            return process.HasExited || Capture(process) != this;
-        } catch (ArgumentException) { return true; }
+        Process process;
+        try { process = Process.GetProcessById(Pid); }
+        catch (ArgumentException) { return true; }
+        using (process) return process.HasExited || Capture(process) != this;
     }
 }
 
@@ -72,11 +72,16 @@ internal sealed class ExperimentalSharingPolicy {
         var originalInvalid = Take<bool>(nameof(SharingConsent.OriginalIdentityInvalid));
         var unresolvedPid = Take<int?>(nameof(SharingConsent.UnresolvedOriginalPid));
         bool Malformed(string name) => root.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;
+        bool invalidFallback = unresolvedPid is not > 0 && Malformed(nameof(SharingConsent.UnresolvedOriginalPid));
+        if (invalidFallback) {
+            originalInvalid = true;
+            unresolvedPid = null;
+        }
         if ((process?.Complete != true || string.IsNullOrWhiteSpace(core)) &&
             (Malformed(nameof(SharingConsent.Core)) || Malformed(nameof(SharingConsent.Process)))) {
             originalInvalid = true;
-            if (process is { Pid: > 0, Complete: false }) unresolvedPid = process.Pid;
-            else if (process == null && root.TryGetProperty(nameof(SharingConsent.Process), out var raw) && raw.ValueKind == JsonValueKind.Object &&
+            if (!invalidFallback && process is { Pid: > 0, Complete: false }) unresolvedPid = process.Pid;
+            else if (!invalidFallback && process == null && root.TryGetProperty(nameof(SharingConsent.Process), out var raw) && raw.ValueKind == JsonValueKind.Object &&
                 raw.TryGetProperty(nameof(SharingProcess.Pid), out var pid) && pid.ValueKind == JsonValueKind.Number &&
                 pid.TryGetInt32(out int parsed) && parsed > 0)
                 unresolvedPid = parsed;

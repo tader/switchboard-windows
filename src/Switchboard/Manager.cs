@@ -64,11 +64,12 @@ public sealed class Manager : IDisposable {
     private bool disposed;
     public Action<string> AccountBrowserOpener { get; set; } = OpenUrl;
     public Manager(Settings? settings=null) : this(settings,value=>value.Save()) {}
-    internal Manager(Settings? settings, Action<Settings> saveSettings, string? preferenceFolder = null) {
+    internal Manager(Settings? settings, Action<Settings> saveSettings, string? preferenceFolder = null,
+        Func<SharingProcess, bool>? inspectProvisionalExit = null) {
         Settings=settings??global::Switchboard.Settings.Load();
         this.saveSettings=saveSettings;
         Sharing = new SharingPipe(SendSharing);
-        PublicSharing = new PublicSharing(this, preferenceFolder ?? global::Switchboard.Settings.Root);
+        PublicSharing = new PublicSharing(this, preferenceFolder ?? global::Switchboard.Settings.Root, inspectProvisionalExit);
         Maintenance.RecoverCommittedRelocation(Settings);
         try { RecoverPendingSelection(); }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) {

@@ -9,6 +9,7 @@ internal sealed partial class PublicSharing {
     private readonly string recoveryData;
     private readonly HashSet<SharingProcess> legacyProcesses = [];
     private readonly HashSet<SharingProcess> provisionalLegacyProcesses = [];
+    private readonly Func<SharingProcess, bool> inspectProvisionalExit;
     internal Func<SharingProcess?>? ReplacementIdentityFixture { get; set; }
     private bool legacyOwnerInspected;
     private bool originalIdentityInvalid;
@@ -41,8 +42,9 @@ internal sealed partial class PublicSharing {
     internal bool EligibilityFailed => eligibilityFailed && Links != null;
     internal bool CanOptIn => !ShutdownPending && !SavePending && !Recovering;
 
-    internal PublicSharing(Manager manager, string preferenceFolder) {
+    internal PublicSharing(Manager manager, string preferenceFolder, Func<SharingProcess, bool>? inspectProvisionalExit) {
         this.manager = manager;
+        this.inspectProvisionalExit = inspectProvisionalExit ?? (candidate => candidate.Exited());
         recoveryRoot = Root;
         recoveryData = manager.Settings.DataPath;
         var legacy = manager.Settings.InstantSharingAuto || manager.Settings.StableSharingAuto ||
@@ -218,27 +220,32 @@ internal sealed partial class PublicSharing {
             await Pipe.Request(Mode, "stop");
         }
         if (legacyRecordsPending != 0 || provisionalLegacyProcesses.Count != 0 ||
-            (originalIdentityInvalid && state.Process == null && state.UnresolvedOriginalPid == null) ||
+            (originalIdentityInvalid && state.Process == null && state.UnresolvedOriginalPid is not > 0) ||
             (needsStartupRecovery && state.Process == null && !legacyOwnerInspected) ||
             legacyProcesses.Any(process => !process.Exited()) ||
-            (state.UnresolvedOriginalPid is { } pid && ProcessStillPresent(pid)))
+            (state.UnresolvedOriginalPid is > 0 and var pid && ProcessStillPresent(pid)))
             throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
         ingressRetired = true;
     }
 
     private static bool ProcessStillPresent(int pid) {
-        try {
-            using var process = Process.GetProcessById(pid);
-            return !process.HasExited;
-        } catch (ArgumentException) { return false; }
+        if (pid <= 0) throw new IOException("The runtime process ID was invalid.");
+        Process process;
+        try { process = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return false; }
+        using (process) return !process.HasExited;
     }
 
     private void InspectLegacyOwners() {
         bool inspectedOriginalRecord = false;
         var replacement = ReplacementIdentityFixture ?? (manager.Running ? manager.SharingProcessIdentity : (Func<SharingProcess?>?)null);
         foreach (var candidate in provisionalLegacyProcesses.ToArray()) {
-            if (candidate.Exited()) {
-                provisionalLegacyProcesses.Remove(candidate);
+            try {
+                if (inspectProvisionalExit(candidate)) {
+                    provisionalLegacyProcesses.Remove(candidate);
+                    continue;
+                }
+            } catch (Exception error) when (ProcessInspectionFailed(error)) {
                 continue;
             }
             if (replacement == null) continue;
@@ -252,7 +259,7 @@ internal sealed partial class PublicSharing {
         // Missing files or a replacement cannot erase earlier ambiguous evidence.
         legacyOwnerInspected = legacyRecordsPending == 0 && (inspectedOriginalRecord || legacyProcesses.Count != 0 ||
             (!manager.Running && !legacyEvidenceRequired &&
-                (!originalIdentityInvalid || policy.State.UnresolvedOriginalPid != null)));
+                (!originalIdentityInvalid || policy.State.UnresolvedOriginalPid is > 0)));
         return;
 
         void Inspect(string path, int record) {
@@ -265,14 +272,13 @@ internal sealed partial class PublicSharing {
                 candidate = ProcessAt(pid, timestamp);
             } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
                 return;
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                InvalidOperationException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException) {
+            } catch (Exception error) when (error is System.Text.Json.JsonException || ProcessInspectionFailed(error)) {
                 legacyRecordsPending |= record;
                 legacyEvidenceRequired = true;
                 return;
             }
             if (candidate != null) {
-                if (replacement == null && provisionalLegacyProcesses.Contains(candidate)) return;
+                if (provisionalLegacyProcesses.Contains(candidate)) return;
                 var original = ClassifyLegacyCandidate(candidate, replacement);
                 if (original == false) return;
                 if (original == null) {
@@ -302,11 +308,14 @@ internal sealed partial class PublicSharing {
         try {
             var current = replacement();
             return current == null ? null : current != candidate;
-        } catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException or
-            InvalidOperationException or KeyNotFoundException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException) {
+        } catch (Exception error) when (error is KeyNotFoundException or System.Text.Json.JsonException || ProcessInspectionFailed(error)) {
             return null;
         }
     }
+
+    private static bool ProcessInspectionFailed(Exception error) =>
+        error is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException or
+            System.ComponentModel.Win32Exception or NotSupportedException or System.Security.SecurityException;
 
     private static bool RecoveryPathExists(string path) {
         try { File.GetAttributes(path); return true; }

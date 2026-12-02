@@ -122,6 +122,8 @@ internal static class SharingChecks {
             await CheckDamagedPolicy(fixture);
             await CheckUnknownEvidenceAcrossRelaunch(fixture);
             await CheckReplacementReclassification(fixture);
+            await CheckInvalidFallbackPids(fixture);
+            await CheckProvisionalInspectionFailure(fixture);
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
 
@@ -388,6 +390,60 @@ internal static class SharingChecks {
             await relaunched.PublicSharing.RetryShutdown();
             Require(relaunched.PublicSharing.ShutdownVerified && !running.HasExited,
                 "Retry did not reconcile the replacement while leaving it running.");
+        } finally {
+            if (!running.HasExited) running.Kill();
+            await running.WaitForExitAsync();
+        }
+    }
+
+    private static async Task CheckInvalidFallbackPids(string fixture) {
+        object[] invalidPids = [-1, 0, (long)int.MaxValue + 1, "123"];
+        for (int index = 0; index < invalidPids.Length; index++) {
+            var folder = Path.Combine(fixture, "invalid-fallback-" + index);
+            Settings.PrivateFolder(folder);
+            var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+            var file = Path.Combine(folder, "experimental-sharing.json");
+            File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(new {
+                Enabled = false, SessionOpen = true, AutoEligible = false, ShutdownPending = true,
+                OriginalIdentityInvalid = true, UnresolvedOriginalPid = invalidPids[index]
+            }));
+            for (int launch = 0; launch < 2; launch++) {
+                using var manager = new Manager(prefs, _ => { }, folder);
+                await manager.PublicSharing.RetrySaving();
+                await manager.PublicSharing.RetryShutdown();
+                var saved = new ExperimentalSharingPolicy(folder, legacy: false).State;
+                Require(saved.UnresolvedOriginalPid == null && saved.OriginalIdentityInvalid &&
+                    saved.ShutdownPending && !manager.PublicSharing.ShutdownVerified,
+                    "An invalid fallback PID cleared the original owner's unresolved state after save or relaunch.");
+            }
+        }
+    }
+
+    private static async Task CheckProvisionalInspectionFailure(string fixture) {
+        var folder = Path.Combine(fixture, "provisional-inspection");
+        var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+        Directory.CreateDirectory(prefs.DataPath);
+        File.WriteAllText(Path.Combine(prefs.DataPath, ".server-lock"), """{"pid":2147483647}""");
+        using var running = LaunchCommand(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+        try {
+            var replacement = SharingProcess.Capture(running);
+            new ExperimentalSharingPolicy(folder, legacy: false).Write(new SharingConsent(
+                false, true, false, true, null, null, null, ProvisionalLegacyProcesses: [replacement]));
+            bool canInspect = false;
+            using var manager = new Manager(prefs, _ => { }, folder, inspectProvisionalExit: candidate =>
+                canInspect ? candidate.Exited() : throw new System.ComponentModel.Win32Exception(5));
+            var sharing = manager.PublicSharing;
+            Require(sharing.ShutdownPending, "Inconclusive startup inspection did not preserve recovery.");
+            sharing.ReplacementIdentityFixture = () => replacement;
+            await sharing.RetrySaving();
+            await sharing.RetryShutdown();
+            var saved = new ExperimentalSharingPolicy(folder, legacy: false).State;
+            Require(!sharing.ShutdownVerified && saved.ProvisionalLegacyProcesses?.Single() == replacement,
+                "Inconclusive process inspection erased the provisional candidate.");
+            canInspect = true;
+            await sharing.RetryShutdown();
+            Require(sharing.ShutdownVerified && !running.HasExited,
+                "Recovery did not converge after inspection became available, or stopped the replacement.");
         } finally {
             if (!running.HasExited) running.Kill();
             await running.WaitForExitAsync();
