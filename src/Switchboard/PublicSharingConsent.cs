@@ -113,13 +113,16 @@ internal sealed partial class PublicSharing {
             needsStartupRecovery = false;
             reconciled = ShutdownVerified = true;
             ShutdownPending = false;
-            // Keep the session marker until clean exit, even after reconciliation.
-            if (savedOff) SavePending = true;
         } finally {
             Recovering = false;
-            manager.Notify();
+            if (reconciled && savedOff) {
+                // RetrySaving publishes confirmed shutdown together with save progress.
+                SavePending = true;
+                await RetrySaving();
+            } else {
+                manager.Notify();
+            }
         }
-        if (savedOff) await RetrySaving();
     }
 
     internal void BeginRecovery() {

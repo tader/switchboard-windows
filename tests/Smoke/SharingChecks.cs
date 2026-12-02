@@ -104,6 +104,7 @@ internal static class SharingChecks {
             }
             window.Hide();
             wait(CheckStaleConsent(fixture, prefs, descendants));
+            wait(CheckSaveBeforeShutdown(fixture, descendants));
             wait(CheckUnassignedConnector(fixture));
 
             if (CloudflareHelper.Supported) {
@@ -153,6 +154,58 @@ internal static class SharingChecks {
                     "Retry saving did not restore deferred focus to the toggle.");
         } finally {
             prior.Changed -= window.Refresh;
+            window.Hide();
+        }
+    }
+
+    private static async Task CheckSaveBeforeShutdown(string fixture,
+        Func<DependencyObject, IEnumerable<DependencyObject>> descendants) {
+        var folder = Path.Combine(fixture, "save-first");
+        var prefs = new Settings {
+            Configured = true, StableSharingAuto = true,
+            DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater")
+        };
+        Directory.CreateDirectory(prefs.DataPath);
+        var serverLock = Path.Combine(prefs.DataPath, ".server-lock");
+        File.WriteAllText(serverLock, System.Text.Json.JsonSerializer.Serialize(new { pid = Environment.ProcessId }));
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.RetrySaving();
+        await sharing.RetryShutdown();
+        Require(sharing.PreferenceSaved && sharing.ShutdownPending,
+            "The fixture did not save off before obtaining shutdown proof.");
+
+        var window = new MainWindow(manager);
+        var feedback = new List<string[]>();
+        void Observe() {
+            window.Refresh();
+            if (sharing.ShutdownVerified)
+                feedback.Add(descendants(window).OfType<TextBlock>().Select(text => text.Text).ToArray());
+        }
+        manager.Changed += Observe;
+        window.Show();
+        try {
+            window.FocusPublicSharing();
+            window.UpdateLayout();
+            File.Delete(serverLock);
+            var file = Path.Combine(folder, "experimental-sharing.json");
+            using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                var shutdown = sharing.RetryShutdown();
+                const string stopped = "Public sharing stopped.";
+                const string saving = "Saving experimental features preference…";
+                const string failed = "Switchboard couldn’t save your preference. Experimental features are off.";
+                Require(feedback.Count > 0 && feedback[0].Contains(stopped) && feedback[0].Contains(saving) &&
+                    feedback.All(row => !row.Contains(failed)),
+                    "Save-first recovery published failure before the follow-up write ran.");
+                await shutdown;
+                Require(feedback.Last().Contains(stopped) && feedback.Last().Contains(failed),
+                    "A failed follow-up write did not retain the shutdown proof and expose saving failure.");
+            }
+            await sharing.RetrySaving();
+            Require(sharing.ShutdownVerified && !sharing.SavePending && sharing.CanOptIn,
+                "Retry saving did not converge independently after shutdown.");
+        } finally {
+            manager.Changed -= Observe;
             window.Hide();
         }
     }
