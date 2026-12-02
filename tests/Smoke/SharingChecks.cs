@@ -120,6 +120,8 @@ internal static class SharingChecks {
             await CheckSaveBeforeShutdown(fixture, descendants);
             await CheckIncompleteOwner(fixture);
             await CheckDamagedPolicy(fixture);
+            await CheckUnknownEvidenceAcrossRelaunch(fixture);
+            await CheckReplacementReclassification(fixture);
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
 
@@ -320,6 +322,76 @@ internal static class SharingChecks {
         await manager.PublicSharing.RetryShutdown();
         Require(manager.PublicSharing.ShutdownPending && !manager.PublicSharing.ShutdownVerified,
             "Missing legacy records were treated as proof for unresolved ownership.");
+    }
+
+    private static async Task CheckUnknownEvidenceAcrossRelaunch(string fixture) {
+        using var former = LaunchCommand(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+        var known = SharingProcess.Capture(former);
+        former.Kill();
+        await former.WaitForExitAsync();
+
+        foreach (var invalidOriginal in new[] { true, false }) {
+            var folder = Path.Combine(fixture, invalidOriginal ? "unreadable-original" : "invalid-record-bits");
+            Settings.PrivateFolder(folder);
+            var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+            var file = Path.Combine(folder, "experimental-sharing.json");
+            var state = new Dictionary<string, object?> {
+                ["Enabled"] = false, ["SessionOpen"] = true, ["AutoEligible"] = false, ["ShutdownPending"] = true,
+                ["LegacyProcesses"] = new[] { known }
+            };
+            if (invalidOriginal) {
+                state["Core"] = "unreadable-original";
+                state["Process"] = new { Pid = "invalid", Created = known.Created };
+            } else {
+                state["LegacyRecordsPending"] = "invalid";
+            }
+            File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(state));
+            for (int launch = 0; launch < 2; launch++) {
+                using var manager = new Manager(prefs, _ => { }, folder);
+                await manager.PublicSharing.RetrySaving();
+                await manager.PublicSharing.RetryShutdown();
+                var saved = new ExperimentalSharingPolicy(folder, legacy: false).State;
+                Require(saved.LegacyProcesses?.Single() == known && saved.ShutdownPending &&
+                    (invalidOriginal ? saved.OriginalIdentityInvalid : saved.LegacyRecordsPending == 3) &&
+                    !manager.PublicSharing.ShutdownVerified,
+                    "An exited legacy owner erased independent unreadable evidence across save or relaunch.");
+            }
+        }
+    }
+
+    private static async Task CheckReplacementReclassification(string fixture) {
+        var folder = Path.Combine(fixture, "replacement-reclassification");
+        var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+        var policy = new ExperimentalSharingPolicy(folder, legacy: false);
+        policy.Write(new SharingConsent(false, true, false, true, null, null, null, LegacyOwnerUnresolved: true));
+        using var running = LaunchCommand(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+        try {
+            var replacement = SharingProcess.Capture(running);
+            using (var manager = new Manager(prefs, _ => { }, folder)) {
+                Directory.CreateDirectory(prefs.DataPath);
+                Directory.CreateDirectory(prefs.StatePath);
+                File.WriteAllText(Path.Combine(prefs.DataPath, ".server-lock"), """{"pid":2147483647}""");
+                File.WriteAllText(Path.Combine(prefs.StatePath, "child.json"),
+                    System.Text.Json.JsonSerializer.Serialize(new { pid = replacement.Pid }));
+                manager.PublicSharing.ReplacementIdentityFixture = () => throw new ArgumentException("Expired replacement PID");
+                await manager.PublicSharing.RetrySaving();
+                await manager.PublicSharing.RetryShutdown();
+                var saved = new ExperimentalSharingPolicy(folder, legacy: false).State;
+                Require(saved.ProvisionalLegacyProcesses?.Single() == replacement && saved.LegacyProcesses?.Length == 0 &&
+                    manager.PublicSharing.ShutdownPending,
+                    "An unclassified live replacement was promoted to original ownership.");
+            }
+
+            using var relaunched = new Manager(prefs, _ => { }, folder);
+            relaunched.PublicSharing.ReplacementIdentityFixture = () => replacement;
+            await relaunched.PublicSharing.RetrySaving();
+            await relaunched.PublicSharing.RetryShutdown();
+            Require(relaunched.PublicSharing.ShutdownVerified && !running.HasExited,
+                "Retry did not reconcile the replacement while leaving it running.");
+        } finally {
+            if (!running.HasExited) running.Kill();
+            await running.WaitForExitAsync();
+        }
     }
 
     private static async Task CheckUnassignedConnector(string fixture) {

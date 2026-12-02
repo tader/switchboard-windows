@@ -8,6 +8,8 @@ internal sealed partial class PublicSharing {
     private readonly string recoveryRoot;
     private readonly string recoveryData;
     private readonly HashSet<SharingProcess> legacyProcesses = [];
+    private readonly HashSet<SharingProcess> provisionalLegacyProcesses = [];
+    internal Func<SharingProcess?>? ReplacementIdentityFixture { get; set; }
     private bool legacyOwnerInspected;
     private bool originalIdentityInvalid;
     private bool legacyEvidenceRequired;
@@ -57,7 +59,8 @@ internal sealed partial class PublicSharing {
             SavePending = true;
             if (state.LegacyProcess != null) legacyProcesses.Add(state.LegacyProcess);
             if (state.LegacyProcesses != null) legacyProcesses.UnionWith(state.LegacyProcesses);
-            if (state.Process == null || legacyRecordsPending != 0) InspectLegacyOwners();
+            if (state.ProvisionalLegacyProcesses != null) provisionalLegacyProcesses.UnionWith(state.ProvisionalLegacyProcesses);
+            if (state.Process == null || legacyRecordsPending != 0 || provisionalLegacyProcesses.Count != 0) InspectLegacyOwners();
         } else if (state.Enabled) {
             Enable(state.AutoEligible);
         }
@@ -109,6 +112,7 @@ internal sealed partial class PublicSharing {
                 ConnectorProcess = reconciled ? null : policy.State.ConnectorProcess,
                 LegacyProcess = null,
                 LegacyProcesses = reconciled ? null : legacyProcesses.ToArray(),
+                ProvisionalLegacyProcesses = reconciled ? null : provisionalLegacyProcesses.ToArray(),
                 LegacyOwnerUnresolved = !reconciled && needsStartupRecovery && policy.State.Process == null && !legacyOwnerInspected,
                 OriginalIdentityInvalid = !reconciled && originalIdentityInvalid,
                 UnresolvedOriginalPid = reconciled ? null : policy.State.UnresolvedOriginalPid,
@@ -134,6 +138,7 @@ internal sealed partial class PublicSharing {
             if (!await Stop()) return;
             needsStartupRecovery = false;
             legacyProcesses.Clear();
+            provisionalLegacyProcesses.Clear();
             originalIdentityInvalid = false;
             reconciled = ShutdownVerified = true;
             ShutdownPending = false;
@@ -161,7 +166,7 @@ internal sealed partial class PublicSharing {
             policy.Write(policy.State with {
                 SessionOpen = false, Core = null, Process = null, Connector = null,
                 ConnectorFile = null, ConnectorNotBefore = 0, ConnectorProcess = null, LegacyProcess = null, LegacyOwnerUnresolved = false, LegacyProcesses = null, OriginalIdentityInvalid = false, UnresolvedOriginalPid = null,
-                LegacyRecordsPending = 0, ConnectorEvidenceUnresolved = false
+                LegacyRecordsPending = 0, ConnectorEvidenceUnresolved = false, ProvisionalLegacyProcesses = null
             });
         } catch { }
     }
@@ -199,18 +204,22 @@ internal sealed partial class PublicSharing {
     private async Task RetireIngress() {
         if (ingressRetired) return;
         var state = policy.State;
-        if (needsStartupRecovery && (state.Process == null && !legacyOwnerInspected || legacyRecordsPending != 0)) {
+        if (needsStartupRecovery && (state.Process == null && !legacyOwnerInspected || legacyRecordsPending != 0 || provisionalLegacyProcesses.Count != 0)) {
             InspectLegacyOwners();
             if (savedOff && (legacyRecordsPending != state.LegacyRecordsPending ||
-                legacyProcesses.Any(process => !(state.LegacyProcesses ?? []).Contains(process))))
-                policy.Write(state with { LegacyProcesses = legacyProcesses.ToArray(), LegacyRecordsPending = legacyRecordsPending });
+                !legacyProcesses.SetEquals(state.LegacyProcesses ?? []) ||
+                !provisionalLegacyProcesses.SetEquals(state.ProvisionalLegacyProcesses ?? [])))
+                policy.Write(state with { LegacyProcesses = legacyProcesses.ToArray(), LegacyRecordsPending = legacyRecordsPending,
+                    ProvisionalLegacyProcesses = provisionalLegacyProcesses.ToArray() });
         }
         if (state.Process is { } original && !original.Exited()) {
             if (Pipe.Instance != state.Core || manager.SharingProcessIdentity() != original)
                 throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
             await Pipe.Request(Mode, "stop");
         }
-        if (legacyRecordsPending != 0 || (needsStartupRecovery && state.Process == null && !legacyOwnerInspected) ||
+        if (legacyRecordsPending != 0 || provisionalLegacyProcesses.Count != 0 ||
+            (originalIdentityInvalid && state.Process == null && state.UnresolvedOriginalPid == null) ||
+            (needsStartupRecovery && state.Process == null && !legacyOwnerInspected) ||
             legacyProcesses.Any(process => !process.Exited()) ||
             (state.UnresolvedOriginalPid is { } pid && ProcessStillPresent(pid)))
             throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
@@ -226,6 +235,18 @@ internal sealed partial class PublicSharing {
 
     private void InspectLegacyOwners() {
         bool inspectedOriginalRecord = false;
+        var replacement = ReplacementIdentityFixture ?? (manager.Running ? manager.SharingProcessIdentity : (Func<SharingProcess?>?)null);
+        foreach (var candidate in provisionalLegacyProcesses.ToArray()) {
+            if (candidate.Exited()) {
+                provisionalLegacyProcesses.Remove(candidate);
+                continue;
+            }
+            if (replacement == null) continue;
+            var classification = ClassifyLegacyCandidate(candidate, replacement);
+            if (classification == null) continue;
+            provisionalLegacyProcesses.Remove(candidate);
+            if (classification == true) legacyProcesses.Add(candidate);
+        }
         Inspect(Path.Combine(recoveryData, ".server-lock"), 1);
         Inspect(Path.Combine(Path.GetDirectoryName(recoveryRoot)!, "child.json"), 2);
         // Missing files or a replacement cannot erase earlier ambiguous evidence.
@@ -251,14 +272,14 @@ internal sealed partial class PublicSharing {
                 return;
             }
             if (candidate != null) {
-                var original = ClassifyLegacyCandidate(candidate, manager.Running ? manager.SharingProcessIdentity : null);
+                if (replacement == null && provisionalLegacyProcesses.Contains(candidate)) return;
+                var original = ClassifyLegacyCandidate(candidate, replacement);
                 if (original == false) return;
-                legacyProcesses.Add(candidate);
                 if (original == null) {
-                    legacyRecordsPending |= record;
-                    legacyEvidenceRequired = true;
+                    provisionalLegacyProcesses.Add(candidate);
                     return;
                 }
+                legacyProcesses.Add(candidate);
             }
             legacyRecordsPending &= ~record;
             inspectedOriginalRecord = true;

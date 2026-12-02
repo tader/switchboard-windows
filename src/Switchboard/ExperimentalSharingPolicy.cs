@@ -31,7 +31,7 @@ internal sealed record SharingConsent([property: JsonRequired] bool Enabled,
     [property: JsonRequired] bool ShutdownPending, string? Core, SharingProcess? Process, string? Connector,
     WindowsRetentionTree.Identity? ConnectorFile = null, long ConnectorNotBefore = 0,
     SharingProcess? ConnectorProcess = null, SharingProcess? LegacyProcess = null,
-    bool LegacyOwnerUnresolved = false, SharingProcess[]? LegacyProcesses = null, bool OriginalIdentityInvalid = false, int? UnresolvedOriginalPid = null, int LegacyRecordsPending = 0, bool ConnectorEvidenceUnresolved = false);
+    bool LegacyOwnerUnresolved = false, SharingProcess[]? LegacyProcesses = null, bool OriginalIdentityInvalid = false, int? UnresolvedOriginalPid = null, int LegacyRecordsPending = 0, bool ConnectorEvidenceUnresolved = false, SharingProcess[]? ProvisionalLegacyProcesses = null);
 
 internal sealed class ExperimentalSharingPolicy {
     private readonly string file;
@@ -106,32 +106,37 @@ internal sealed class ExperimentalSharingPolicy {
         }
         if (connectorProcess == null && Malformed(nameof(SharingConsent.ConnectorProcess))) connectorUnknown = true;
 
-        var records = Take<int>(nameof(SharingConsent.LegacyRecordsPending));
+        var recordBits = Take<int?>(nameof(SharingConsent.LegacyRecordsPending));
+        var records = recordBits ?? (root.TryGetProperty(nameof(SharingConsent.LegacyRecordsPending), out _) ? 3 : 0);
         var legacyUnknown = Take<bool>(nameof(SharingConsent.LegacyOwnerUnresolved));
         if (records is < 0 or > 3) { records = 3; legacyUnknown = true; }
         var legacy = new HashSet<SharingProcess>();
-        void AddLegacy(JsonElement entry) {
+        void AddLegacy(JsonElement entry, HashSet<SharingProcess> target) {
             SharingProcess? candidate = null;
             try { candidate = entry.Deserialize<SharingProcess>(); } catch (JsonException) { }
-            if (candidate?.Complete == true) legacy.Add(candidate);
+            if (candidate?.Complete == true) target.Add(candidate);
             else { damaged = true; legacyUnknown = true; records |= 3; }
         }
-        if (Malformed(nameof(SharingConsent.LegacyProcess))) AddLegacy(root.GetProperty(nameof(SharingConsent.LegacyProcess)));
-        if (Malformed(nameof(SharingConsent.LegacyProcesses))) {
-            var entries = root.GetProperty(nameof(SharingConsent.LegacyProcesses));
+        if (Malformed(nameof(SharingConsent.LegacyProcess))) AddLegacy(root.GetProperty(nameof(SharingConsent.LegacyProcess)), legacy);
+        var provisional = new HashSet<SharingProcess>();
+        ReadOwners(nameof(SharingConsent.LegacyProcesses), legacy);
+        ReadOwners(nameof(SharingConsent.ProvisionalLegacyProcesses), provisional);
+        void ReadOwners(string name, HashSet<SharingProcess> target) {
+            if (!Malformed(name)) return;
+            var entries = root.GetProperty(name);
             if (entries.ValueKind == JsonValueKind.Array)
-                foreach (var entry in entries.EnumerateArray()) AddLegacy(entry);
+                foreach (var entry in entries.EnumerateArray()) AddLegacy(entry, target);
             else { damaged = true; legacyUnknown = true; records |= 3; }
         }
 
         bool recover = damaged || originalInvalid || connectorUnknown || enabled == null || session == null ||
             eligible == null || pending == null || (enabled == true && pending == true) ||
-            (enabled == false && eligible == true) || records != 0 || legacyUnknown;
+            (enabled == false && eligible == true) || records != 0 || legacyUnknown || provisional.Count != 0;
         return new SharingConsent(!recover && enabled == true, recover || session == true,
             !recover && eligible == true, recover || pending == true, core, process, connector, image, launchTime,
             connectorProcess, LegacyOwnerUnresolved: legacyUnknown, LegacyProcesses: legacy.ToArray(),
             OriginalIdentityInvalid: originalInvalid, UnresolvedOriginalPid: unresolvedPid,
-            LegacyRecordsPending: records, ConnectorEvidenceUnresolved: connectorUnknown);
+            LegacyRecordsPending: records, ConnectorEvidenceUnresolved: connectorUnknown, ProvisionalLegacyProcesses: provisional.ToArray());
     }
 
     internal void Write(SharingConsent value) {
