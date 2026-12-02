@@ -6,6 +6,7 @@ public partial class App : System.Windows.Application {
     private readonly CancellationTokenSource activationStop=new();
     private Mutex? mutex;
     private TrayPresentation? tray;
+    internal static string ProfileWriterName(string userSid) => @"Global\Switchboard-" + userSid;
     private Manager? manager;
     private MainWindow? settings;
     private readonly System.Windows.Threading.DispatcherTimer updateTimer = new() { Interval = TimeSpan.FromDays(1) };
@@ -19,8 +20,10 @@ public partial class App : System.Windows.Application {
         Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         ThemeMode=System.Windows.ThemeMode.System;
         base.OnStartup(e);
-        mutex = new Mutex(true, "Local\\Switchboard-" + System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value, out var first);
-        var pipeName="Switchboard-activate-"+System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+        var userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+        // Hold one writer for this per-user profile across all Windows logon sessions.
+        mutex = new Mutex(true, ProfileWriterName(userSid), out var first);
+        var pipeName="Switchboard-activate-"+userSid;
         if (!first) {try{using var pipe=new System.IO.Pipes.NamedPipeClientStream(".",pipeName,System.IO.Pipes.PipeDirection.Out);pipe.Connect(2000);pipe.Write(System.Text.Encoding.UTF8.GetBytes("show-settings"));}catch(System.IO.IOException){}catch(TimeoutException){}Shutdown();return;}
 
 #if APP_UPGRADE_FIXTURE

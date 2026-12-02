@@ -13,13 +13,15 @@ internal sealed record SharingProcess(int Pid, long Created) {
             using var process = Process.GetProcessById(Pid);
             return process.HasExited || Capture(process) != this;
         } catch (ArgumentException) { return true; }
-        catch (InvalidOperationException) { return true; }
     }
 }
 
 internal sealed record SharingConsent([property: JsonRequired] bool Enabled,
     [property: JsonRequired] bool SessionOpen, [property: JsonRequired] bool AutoEligible,
-    [property: JsonRequired] bool ShutdownPending, string? Core, SharingProcess? Process, string? Connector);
+    [property: JsonRequired] bool ShutdownPending, string? Core, SharingProcess? Process, string? Connector,
+    WindowsRetentionTree.Identity? ConnectorFile = null, long ConnectorNotBefore = 0,
+    SharingProcess? ConnectorProcess = null, SharingProcess? LegacyProcess = null,
+    bool LegacyOwnerUnresolved = false);
 
 internal sealed class ExperimentalSharingPolicy {
     private readonly string file;

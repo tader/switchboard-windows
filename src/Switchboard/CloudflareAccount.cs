@@ -66,10 +66,13 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
 
     internal async Task<string> EnsureRecord(StableReservation reservation, StableAddress address, CancellationToken cancellation) {
         var found = await RecordsFor(address.Host, cancellation);
-        if (found.Length > 0) {
-            if (found.Length == 1 && Owned(found[0], reservation, address)) return RecordId(found[0]);
-            throw new IOException("That Cloudflare address is already in use.");
+        if (found.Length == 1 && Owned(found[0], reservation, address)) {
+            var id = RecordId(found[0]);
+            if (address.Record == null || string.Equals(address.Record, id, StringComparison.OrdinalIgnoreCase)) return id;
         }
+        if (address.Record != null)
+            throw new IOException("The recorded Cloudflare DNS record is missing or has changed. The saved reservation was kept.");
+        if (found.Length > 0) throw new IOException("That Cloudflare address is already in use.");
         var result = await Send(HttpMethod.Post, Records, new {
             type = "CNAME", name = address.Host, content = reservation.Tunnel + ".cfargotunnel.com",
             proxied = true, ttl = 1, comment = reservation.Name

@@ -7,6 +7,9 @@ internal sealed partial class PublicSharing {
     private readonly ExperimentalSharingPolicy policy;
     private readonly string recoveryRoot;
     private readonly string recoveryData;
+    private SharingProcess? legacyProcess;
+    private bool legacyOwnerInspected;
+    private readonly bool priorLegacyInspectionFailed;
     private bool ingressRetired;
     private bool connectorRetired;
     private long consentEpoch;
@@ -38,14 +41,18 @@ internal sealed partial class PublicSharing {
         recoveryRoot = Root;
         recoveryData = manager.Settings.DataPath;
         var legacy = manager.Settings.InstantSharingAuto || manager.Settings.StableSharingAuto ||
-            Directory.Exists(Root) || File.Exists(Path.Combine(manager.Settings.DataPath, "public-ingress.json"));
+            RecoveryPathExists(Root) || RecoveryPathExists(Path.Combine(recoveryData, "public-ingress.json"));
         policy = new ExperimentalSharingPolicy(preferenceFolder, legacy);
         var state = policy.State;
+        priorLegacyInspectionFailed = state.LegacyOwnerUnresolved;
         Interrupted = state.SessionOpen;
         ShutdownPending = Interrupted || state.ShutdownPending;
         needsStartupRecovery = ShutdownPending;
         if (ShutdownPending) {
             SavePending = true;
+            legacyProcess = state.LegacyProcess;
+            legacyOwnerInspected = legacyProcess != null;
+            if (state.Process == null && !legacyOwnerInspected && !priorLegacyInspectionFailed) InspectLegacyOwner();
         } else if (state.Enabled) {
             Enable(state.AutoEligible);
         }
@@ -91,7 +98,12 @@ internal sealed partial class PublicSharing {
             policy.Write(policy.State with {
                 Enabled = false, AutoEligible = false, ShutdownPending = !reconciled,
                 Core = reconciled ? null : policy.State.Core, Process = reconciled ? null : policy.State.Process,
-                Connector = reconciled ? null : policy.State.Connector
+                Connector = reconciled ? null : policy.State.Connector,
+                ConnectorFile = reconciled ? null : policy.State.ConnectorFile,
+                ConnectorNotBefore = reconciled ? 0 : policy.State.ConnectorNotBefore,
+                ConnectorProcess = reconciled ? null : policy.State.ConnectorProcess,
+                LegacyProcess = reconciled ? null : legacyProcess,
+                LegacyOwnerUnresolved = !reconciled && needsStartupRecovery && policy.State.Process == null && !legacyOwnerInspected
             });
             SavePending = false;
             savedOff = PreferenceSaved = true;
@@ -111,6 +123,7 @@ internal sealed partial class PublicSharing {
             if (stopTask is { } running) await running;
             if (!await Stop()) return;
             needsStartupRecovery = false;
+            legacyProcess = null;
             reconciled = ShutdownVerified = true;
             ShutdownPending = false;
         } finally {
@@ -135,7 +148,8 @@ internal sealed partial class PublicSharing {
         if (SavePending || ShutdownPending || stopping || providerBusy || !policy.State.SessionOpen) return;
         try {
             policy.Write(policy.State with {
-                SessionOpen = false, Core = null, Process = null, Connector = null
+                SessionOpen = false, Core = null, Process = null, Connector = null,
+                ConnectorFile = null, ConnectorNotBefore = 0, ConnectorProcess = null, LegacyProcess = null, LegacyOwnerUnresolved = false
             });
         } catch { }
     }
@@ -173,46 +187,63 @@ internal sealed partial class PublicSharing {
     private async Task RetireIngress() {
         if (ingressRetired) return;
         var state = policy.State;
-        if (state.Process?.Exited() != true) {
-            var expected = state.Core ?? owner;
-            if (expected == null && needsStartupRecovery) expected = Pipe.Instance;
-            if (expected == null) {
-                if (state.Process != null || (needsStartupRecovery && (manager.Running || LegacyCoreMayBeAlive())))
-                    throw new IOException("Switchboard could not confirm that public access is off.");
-            } else {
-                if (Pipe.Instance != expected)
-                    throw new IOException("The owning Switchboard runtime has not confirmed shutdown.");
-                await Pipe.Request(Mode, "stop");
-            }
+        if (state.Process is { } original && !original.Exited()) {
+            if (Pipe.Instance != state.Core || manager.SharingProcessIdentity() != original)
+                throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
+            await Pipe.Request(Mode, "stop");
+        } else if (state.Process == null && needsStartupRecovery) {
+            // A replacement may be ready while the original still owns ingress.
+            // Never use a replacement acknowledgement to resolve unknown legacy ownership.
+            if (!legacyOwnerInspected && !priorLegacyInspectionFailed && !manager.Running) InspectLegacyOwner();
+            if (!legacyOwnerInspected || legacyProcess?.Exited() == false)
+                throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
         }
         ingressRetired = true;
     }
 
-    private bool LegacyCoreMayBeAlive() {
-        var path = Path.Combine(recoveryData, ".server-lock");
-        try {
-            using var stream = File.OpenRead(path);
-            using var entry = System.Text.Json.JsonDocument.Parse(stream);
-            var pid = entry.RootElement.GetProperty("pid").GetInt32();
-            using var process = Process.GetProcessById(pid);
-            // The core writes the lock after process creation. A later process with this
-            // PID cannot be the original core, even if it is also a Node process.
-            return !process.HasExited && process.StartTime.ToUniversalTime() <= File.GetLastWriteTimeUtc(path);
-        } catch (FileNotFoundException) { return false; }
-        catch (DirectoryNotFoundException) { return false; }
-        catch (ArgumentException) { return false; }
+    private void InspectLegacyOwner() {
+        foreach (var path in new[] {
+            Path.Combine(recoveryData, ".server-lock"),
+            Path.Combine(Path.GetDirectoryName(recoveryRoot)!, "child.json")
+        }) {
+            try {
+                using var stream = File.OpenRead(path);
+                using var entry = System.Text.Json.JsonDocument.Parse(stream);
+                var pid = entry.RootElement.GetProperty("pid").GetInt32();
+                if (pid <= 0) throw new IOException("The original runtime process ID was invalid.");
+                using var process = Process.GetProcessById(pid);
+                var identity = SharingProcess.Capture(process);
+                if (!process.HasExited && identity.Created <= File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks)
+                    legacyProcess = identity;
+                break;
+            } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+                continue;
+            } catch (ArgumentException) {
+                break; // The PID published by the original owner is no longer present.
+            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                InvalidOperationException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException or KeyNotFoundException) {
+                return; // Ambiguous ownership stays pending.
+            }
+        }
+        legacyOwnerInspected = true;
+    }
+
+    private static bool RecoveryPathExists(string path) {
+        try { File.GetAttributes(path); return true; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return true; }
     }
 
     private async Task RetireConnector(CloudflareHelper? connector) {
         if (connectorRetired) return;
         if (connector != null) await connector.Stop();
         await FinishPreviousConnector();
-        if (policy.State.Connector is { } executable) {
-            await CloudflareHelper.RetireOwnedExecutable(executable);
-            File.Delete(executable);
-        }
+        var state = policy.State;
+        if (state.Connector is { } executable)
+            await CloudflareHelper.RetireRecordedLaunch(Root, executable, state.ConnectorFile,
+                state.ConnectorNotBefore, state.ConnectorProcess);
         if (ShutdownPending)
-            await Task.WhenAll(CloudflareHelper.RecoveryExecutables(recoveryRoot).Select(CloudflareHelper.RetireOwnedExecutable));
+            await CloudflareHelper.RetireLegacyConnectors(recoveryRoot, state.Connector);
         connectorRetired = true;
     }
 }

@@ -96,16 +96,20 @@ internal static class SharingChecks {
                 Require(!interrupted.PublicSharing.Enabled && interrupted.PublicSharing.Interrupted,
                     "An interrupted session restored stale consent.");
             }
-            manager.PublicSharing.FinishSession();
+            wait(Quit(manager));
             using (var relaunched = new Manager(prefs, _ => { }, fixture)) {
-                Require(relaunched.PublicSharing.Enabled && relaunched.PublicSharing.AutoRequiresStart,
-                    "A clean relaunch lost consent or enabled unverified autostart.");
-                relaunched.PublicSharing.FinishSession();
+                Require(relaunched.PublicSharing.Enabled,
+                    $"Clean relaunch lost consent: interrupted={relaunched.PublicSharing.Interrupted}, " +
+                    $"savePending={relaunched.PublicSharing.SavePending}, optInFailed={relaunched.PublicSharing.OptInFailed}.");
+                Require(relaunched.PublicSharing.AutoRequiresStart,
+                    "Clean relaunch enabled saved autostart without a verified manual Start.");
+                wait(Quit(relaunched));
             }
             window.Hide();
             wait(CheckStaleConsent(fixture, prefs, descendants));
             wait(CheckSaveBeforeShutdown(fixture, descendants));
             wait(CheckUnassignedConnector(fixture));
+            CheckProfileWriter();
 
             if (CloudflareHelper.Supported) {
                 using var badDownload = new HttpClient(new InvalidBinary());
@@ -116,6 +120,17 @@ internal static class SharingChecks {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
         }
+    }
+
+    private static async Task Quit(Manager manager) =>
+        Require(await manager.Shutdown(), "The manager could not complete its clean quit.");
+
+    private static void CheckProfileWriter() {
+        var name = App.ProfileWriterName("fixture-" + Guid.NewGuid().ToString("N"));
+        Require(name.StartsWith(@"Global\"), "The profile writer guard is session-local.");
+        using var first = new Mutex(true, name, out var acquired);
+        using var second = new Mutex(true, name, out var duplicate);
+        Require(acquired && !duplicate, "Two managers could claim the same profile writer guard.");
     }
 
     private static async Task CheckStaleConsent(string fixture, Settings prefs,
@@ -167,46 +182,59 @@ internal static class SharingChecks {
         };
         Directory.CreateDirectory(prefs.DataPath);
         var serverLock = Path.Combine(prefs.DataPath, ".server-lock");
-        File.WriteAllText(serverLock, System.Text.Json.JsonSerializer.Serialize(new { pid = Environment.ProcessId }));
-        using var manager = new Manager(prefs, _ => { }, folder);
-        var sharing = manager.PublicSharing;
-        await sharing.RetrySaving();
-        await sharing.RetryShutdown();
-        Require(sharing.PreferenceSaved && sharing.ShutdownPending,
-            "The fixture did not save off before obtaining shutdown proof.");
-
-        var window = new MainWindow(manager);
-        var feedback = new List<string[]>();
-        void Observe() {
-            window.Refresh();
-            if (sharing.ShutdownVerified)
-                feedback.Add(descendants(window).OfType<TextBlock>().Select(text => text.Text).ToArray());
-        }
-        manager.Changed += Observe;
-        window.Show();
+        using var original = LaunchCommand(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
         try {
-            window.FocusPublicSharing();
-            window.UpdateLayout();
-            File.Delete(serverLock);
-            var file = Path.Combine(folder, "experimental-sharing.json");
-            using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read)) {
-                var shutdown = sharing.RetryShutdown();
-                const string stopped = "Public sharing stopped.";
-                const string saving = "Saving experimental features preference…";
-                const string failed = "Switchboard couldn’t save your preference. Experimental features are off.";
-                Require(feedback.Count > 0 && feedback[0].Contains(stopped) && feedback[0].Contains(saving) &&
-                    feedback.All(row => !row.Contains(failed)),
-                    "Save-first recovery published failure before the follow-up write ran.");
-                await shutdown;
-                Require(feedback.Last().Contains(stopped) && feedback.Last().Contains(failed),
-                    "A failed follow-up write did not retain the shutdown proof and expose saving failure.");
-            }
+            File.WriteAllText(serverLock, System.Text.Json.JsonSerializer.Serialize(new { pid = original.Id }));
+            using var manager = new Manager(prefs, _ => { }, folder);
+            var sharing = manager.PublicSharing;
             await sharing.RetrySaving();
-            Require(sharing.ShutdownVerified && !sharing.SavePending && sharing.CanOptIn,
-                "Retry saving did not converge independently after shutdown.");
+            manager.Sharing.AcceptStatus(System.Text.Json.JsonSerializer.SerializeToElement(new {
+                @event = "status", ready = true, lifecycle = "open", sharingBridge = new { protocol = 2, priorityStop = true },
+                sharing = new { protocol = 2, priorityStop = true, instance = "replacement", modes = new[] { "stable" },
+                    ingress = "loopback-tls", proof = "manager-https-v2" }
+            }));
+            File.Delete(serverLock);
+            await sharing.RetryShutdown();
+            Require(sharing.PreferenceSaved && sharing.ShutdownPending && !sharing.ShutdownVerified,
+                "The fixture did not save off before obtaining shutdown proof.");
+
+            var window = new MainWindow(manager);
+            var feedback = new List<string[]>();
+            void Observe() {
+                window.Refresh();
+                if (sharing.ShutdownVerified)
+                    feedback.Add(descendants(window).OfType<TextBlock>().Select(text => text.Text).ToArray());
+            }
+            manager.Changed += Observe;
+            window.Show();
+            try {
+                window.FocusPublicSharing();
+                window.UpdateLayout();
+                original.Kill();
+                await original.WaitForExitAsync();
+                var file = Path.Combine(folder, "experimental-sharing.json");
+                using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    var shutdown = sharing.RetryShutdown();
+                    const string stopped = "Public sharing stopped.";
+                    const string saving = "Saving experimental features preference…";
+                    const string failed = "Switchboard couldn’t save your preference. Experimental features are off.";
+                    Require(feedback.Count > 0 && feedback[0].Contains(stopped) && feedback[0].Contains(saving) &&
+                        feedback.All(row => !row.Contains(failed)),
+                        "Save-first recovery published failure before the follow-up write ran.");
+                    await shutdown;
+                    Require(feedback.Last().Contains(stopped) && feedback.Last().Contains(failed),
+                        "A failed follow-up write did not retain the shutdown proof and expose saving failure.");
+                }
+                await sharing.RetrySaving();
+                Require(sharing.ShutdownVerified && !sharing.SavePending && sharing.CanOptIn,
+                    "Retry saving did not converge independently after shutdown.");
+            } finally {
+                manager.Changed -= Observe;
+                window.Hide();
+            }
         } finally {
-            manager.Changed -= Observe;
-            window.Hide();
+            if (!original.HasExited) original.Kill();
+            await original.WaitForExitAsync();
         }
     }
 
@@ -219,16 +247,32 @@ internal static class SharingChecks {
         var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
         File.Copy(cmd, owned);
         File.Copy(cmd, unrelated);
-        System.Diagnostics.Process Launch(string file) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) {
-            Arguments = "/d /q /k", UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
-        })!;
-        using var other = Launch(unrelated);
-        using var orphan = Launch(owned);
+        using var other = LaunchCommand(unrelated);
+        using var orphan = LaunchCommand(owned);
         try {
             var identity = SharingProcess.Capture(other);
             Require((identity with { Created = identity.Created - 1 }).Exited(),
                 "The process identity did not reject a reused PID.");
-            await CloudflareHelper.RetireOwnedExecutable(owned);
+            using (var installation = WindowsRetentionTree.Pin(fixture)) {
+                var fileIdentity = installation.ChildIdentity(name)!;
+                try {
+                    await CloudflareHelper.RetireRecordedLaunch(fixture, unrelated, fileIdentity, 0, null);
+                    throw new Exception("Recovery accepted a launch outside the installation.");
+                } catch (IOException) { }
+                try {
+                    await CloudflareHelper.RetireRecordedLaunch(fixture, owned, fileIdentity, 0, identity);
+                    throw new Exception("Recovery accepted a different launch identity.");
+                } catch (IOException) { }
+                Require(!orphan.HasExited && !other.HasExited,
+                    "Rejected connector ownership modified a process.");
+                await CloudflareHelper.RetireRecordedLaunch(fixture, owned, fileIdentity, 0, null);
+            }
+            var invalidRoot = Path.Combine(fixture, "invalid-root");
+            File.WriteAllText(invalidRoot, "An inspection error cannot be reported as retirement.");
+            try {
+                await CloudflareHelper.RetireLegacyConnectors(invalidRoot, null);
+                throw new Exception("Recovery treated an invalid connector directory as an empty one.");
+            } catch (IOException) { }
             Require(orphan.HasExited && !other.HasExited,
                 "Recovery missed an unassigned connector or stopped a same-named unrelated process.");
         } finally {
@@ -237,6 +281,11 @@ internal static class SharingChecks {
             await Task.WhenAll(other.WaitForExitAsync(), orphan.WaitForExitAsync());
         }
     }
+
+    private static System.Diagnostics.Process LaunchCommand(string file) =>
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) {
+            Arguments = "/d /q /k", UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+        })!;
 
     private static async Task CheckInstaller(string fixture, HttpClient badDownload) {
         var existing = await CloudflareHelper.Install(fixture, default);

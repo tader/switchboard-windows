@@ -141,10 +141,23 @@ internal sealed partial class PublicSharing {
             if (mode == Stable && (saved == null || saved.Target != target || string.IsNullOrEmpty(token)))
                 throw new StableEndpointRecoveryException();
             var launch = Path.Combine(Root, $"owned-connector-{Guid.NewGuid():N}.exe");
-            policy.Write(policy.State with { Connector = launch });
-            File.Copy(exe, launch);
+            policy.Write(policy.State with {
+                Connector = launch, ConnectorFile = null, ConnectorNotBefore = DateTime.UtcNow.Ticks, ConnectorProcess = null
+            });
+            using var launchDirectory = WindowsRetentionTree.Pin(Root);
+            var pendingLaunch = launch + ".pending";
+            File.Copy(exe, pendingLaunch);
+            var file = launchDirectory.ChildIdentity(Path.GetFileName(pendingLaunch))
+                ?? throw new IOException("The connector executable could not be identified.");
+            try {
+                policy.Write(policy.State with { ConnectorFile = file, ConnectorNotBefore = File.GetCreationTimeUtc(pendingLaunch).Ticks });
+                File.Move(pendingLaunch, launch);
+            } finally {
+                launchDirectory.RemoveFile(Path.GetFileName(pendingLaunch), file);
+            }
             var connector = helper = new CloudflareHelper();
             connector.Start(launch, Root, target, CaPath, token);
+            policy.Write(policy.State with { ConnectorProcess = connector.ProcessIdentity });
             Report("Checking the public address…");
             var host = saved == null ? await connector.Origin.WaitAsync(TimeSpan.FromSeconds(30), cancellation) : "https://" + saved.Current.Host;
             RequireConsent(cancellation);
@@ -360,7 +373,11 @@ internal sealed partial class PublicSharing {
             RequireConsent(cancellation);
             await provider.Configure(saved, [saved.Current], CaFile, cancellation);
             RequireConsent(cancellation);
-            var record = await provider.EnsureRecord(saved, saved.Current, cancellation);
+            if (saved.PendingSetupRecord != null && saved.Current.Record != null &&
+                !string.Equals(saved.PendingSetupRecord, saved.Current.Record, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The saved setup DNS record conflicts with the current reservation.");
+            var setupAddress = saved.Current with { Record = saved.PendingSetupRecord ?? saved.Current.Record };
+            var record = await provider.EnsureRecord(saved, setupAddress, cancellation);
             SaveProviderFact(saved, saved with { PendingSetupRecord = record });
             saved = saved with { PendingSetupRecord = record };
             RequireConsent(cancellation);

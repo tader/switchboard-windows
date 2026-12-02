@@ -63,6 +63,21 @@ internal static class ProviderChecks {
         Expect(HttpMethod.Get, "?name=" + host, new[] { new { id = recordId, name = host, type = "CNAME", content = tunnelId + ".cfargotunnel.com", comment = name, proxied = true } });
         Expect(HttpMethod.Delete, "/dns_records/" + recordId, new { id = recordId });
         await client.DeleteRecord(reservation, reservation.Current, default);
+        var recorded = reservation.Current with { Record = recordId };
+        var replacement = new string('d', 32);
+        var ownedRecord = new { id = recordId, name = host, type = "CNAME", content = tunnelId + ".cfargotunnel.com", comment = name, proxied = true };
+        Expect(HttpMethod.Get, "?name=" + host, new[] { ownedRecord });
+        Require(await client.EnsureRecord(reservation, recorded, default) == recordId, "The exact recorded DNS ID was rejected.");
+        foreach (var response in new object[] {
+            new[] { new { id = replacement, ownedRecord.name, ownedRecord.type, ownedRecord.content, ownedRecord.comment, ownedRecord.proxied } },
+            Array.Empty<object>()
+        }) {
+            Expect(HttpMethod.Get, "?name=" + host, response);
+            try {
+                await client.EnsureRecord(reservation, recorded, default);
+                throw new Exception("Recovery accepted a different or missing recorded DNS ID.");
+            } catch (IOException) { }
+        }
         Require(responses.Count == 0, "A provider operation was skipped.");
         Console.WriteLine("Stable provider verification, idempotent tunnel creation, TLS rules and owned DNS cleanup passed.");
     }
