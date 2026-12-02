@@ -9,19 +9,19 @@ namespace Switchboard;
 
 internal sealed record StableAddress(string Host, string? Record = null);
 internal sealed record StableReservation(string Account, string Zone, string Domain, string Name,
-    string Target, string? Tunnel, StableAddress Current, StableAddress? Candidate = null, StableAddress? Retired = null, bool PendingCutover = false);
+    string Target, string? Tunnel, StableAddress Current, StableAddress? Candidate = null, StableAddress? Retired = null, bool PendingCutover = false, string? PendingSetupRecord = null);
 
-internal sealed class CloudflareAccount(string account, string zone, string token, HttpClient client) {
+internal sealed class CloudflareAccount(string account, string zone, string token, HttpClient client, Action? authorize) {
     private static readonly HttpClient Api = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { BaseAddress = new Uri("https://api.cloudflare.com/client/v4/"), Timeout = TimeSpan.FromSeconds(15) };
     private string Tunnels => $"accounts/{account}/cfd_tunnel";
     private string Records => $"zones/{zone}/dns_records";
 
-    internal static CloudflareAccount Connect(string account, string zone, string token, HttpClient? client = null) {
+    internal static CloudflareAccount Connect(string account, string zone, string token, HttpClient? client = null, Action? authorize = null) {
         if (!Id(account) || !Id(zone)) throw new IOException("Enter the 32-character Cloudflare Account ID and Zone ID.");
         if (token.Length is < 1 or > 2048 || token.Any(c => c <= ' ' || c >= 127))
             throw new IOException("Enter a Cloudflare API token without spaces or line breaks.");
-        return new(account, zone, token, client ?? Api);
+        return new(account, zone, token, client ?? Api, authorize);
     }
 
     internal static bool Id(string? value) => value != null && Regex.IsMatch(value, @"^[a-fA-F0-9]{32}\z");
@@ -106,6 +106,8 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
         SharingPipe.Field(record, "proxied").ValueKind == JsonValueKind.True;
 
     private async Task<JsonElement> Send(HttpMethod method, string path, object? body, CancellationToken cancellation) {
+        cancellation.ThrowIfCancellationRequested();
+        authorize?.Invoke();
         using var request = new HttpRequestMessage(method, path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (body != null) request.Content = JsonContent.Create(body);

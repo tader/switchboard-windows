@@ -50,7 +50,7 @@ internal static class RecoveryChecks {
                 _ => coreState
             };
             pipe.AcceptResult(JsonSerializer.SerializeToElement(new {
-                requestId = id, sharingBridge = bridge, state = coreState, generation, mode
+                requestId = id, sharingBridge = bridge, instance = "one", state = coreState, generation, mode
             }));
             return Task.CompletedTask;
         });

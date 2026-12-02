@@ -44,7 +44,9 @@ public partial class App : System.Windows.Application {
         var menu = tray.Menu;
         Forms.ToolStripItem Add(string title, Action action) => menu.Items.Add(title, null, (_, _) => Dispatcher.Invoke(action));
         Add("Settings…", ShowSettings);
-        Add("Public sharing…", () => { ShowSettings(); settings!.FocusPublicSharing(); });
+        var sharingItem = Add("Public Sharing (Experimental)…", () => { ShowSettings(); settings!.FocusPublicSharing(); });
+        sharingItem.AccessibleName = "Public Sharing (Experimental)";
+        sharingItem.Available = manager.PublicSharing.Enabled;
         var openItem=Add("Open Switchboard", manager.Open);
         var startItem=Add("Start", async () => await StartFromTray());
         var stopItem=Add("Stop", async () => await manager.Stop());
@@ -52,6 +54,10 @@ public partial class App : System.Windows.Application {
         Add("Show Logs", manager.ShowLogs);
         Add("Quit Switchboard", async () => { if (await manager.Shutdown()) Shutdown(); });
         menu.Opening+=(_,_)=>{
+            sharingItem.Available = manager.PublicSharing.Enabled;
+            var oldImage = sharingItem.Image;
+            sharingItem.Image = global::Switchboard.MainWindow.ExperimentalMenuIcon(menu.ForeColor);
+            oldImage?.Dispose();
             openItem.Enabled=manager.ServerStarted;
             startItem.Enabled=!manager.Running&&!manager.Busy;
             stopItem.Enabled=manager.Running&&!manager.Busy;
@@ -61,6 +67,7 @@ public partial class App : System.Windows.Application {
             if (manager.ServerStarted) manager.Open(); else ShowSettings();
         }));
         manager.Changed += () => Dispatcher.Invoke(() => {
+            sharingItem.Available = manager.PublicSharing.Enabled;
             tray.Update(manager.ServerStatus,manager.Attention);
             settings?.Refresh();
         });
@@ -74,6 +81,7 @@ public partial class App : System.Windows.Application {
         }
         manager.Changed += RecordRuntimeReady;
 #endif
+        manager.PublicSharing.BeginRecovery();
         if (manager.Settings.Configured && manager.Settings.StartServer) _ = manager.Start();
     }
     private Task StartFromTray() => settings?.StartServer() ?? manager!.Start();

@@ -164,11 +164,33 @@ public sealed partial class MainWindow : Window {
                 header.Children.Add(new System.Windows.Controls.ProgressBar { IsIndeterminate=true, Height=4, Margin=new Thickness(0,4,0,4) });
             if (manager.CanCancelInstallation)
                 Button("Cancel Installation",()=>{manager.Installation?.Cancel();return Task.CompletedTask;},true,header);
+            if (!advanced && !manager.PublicSharing.Enabled && body.Children.Contains(publicSharingPanel) &&
+                Keyboard.FocusedElement is FrameworkElement retained && body.IsAncestorOf(retained) &&
+                !publicSharingPanel.IsAncestorOf(retained)) {
+                body.Children.Remove(publicSharingPanel);
+                publicSharingPanel.Children.Clear();
+                sharingControls.Clear();
+                publicSharingHeading = null;
+                sharingNotice = null;
+                return;
+            }
             if (!forceBody && !manager.Busy && !manager.Running &&
-                Keyboard.FocusedElement is TextBox { IsReadOnly: false } field && body.IsAncestorOf(field)) return;
-            if (!forceBody && Keyboard.FocusedElement is PasswordBox entry && body.IsAncestorOf(entry)) return;
+                Keyboard.FocusedElement is TextBox { IsReadOnly: false } field && body.IsAncestorOf(field) &&
+                (manager.PublicSharing.Enabled || !publicSharingPanel.IsAncestorOf(field))) return;
+            if (!forceBody && Keyboard.FocusedElement is PasswordBox entry && body.IsAncestorOf(entry) &&
+                (manager.PublicSharing.Enabled || !body.Children.Contains(publicSharingPanel))) return;
             var sharingFocus = (Keyboard.FocusedElement as FrameworkElement) is { } focused && publicSharingPanel.IsAncestorOf(focused)
                 ? AutomationProperties.GetAutomationId(focused) : null;
+            var experimentalFocus = Keyboard.FocusedElement is FrameworkElement focus &&
+                body.IsAncestorOf(focus) &&
+                AutomationProperties.GetAutomationId(focus).StartsWith("Experimental", StringComparison.Ordinal)
+                ? AutomationProperties.GetAutomationId(focus) : null;
+            if (!advanced && IsActive && sharingFocus != null && (!manager.PublicSharing.Enabled ||
+                (sharingFocus == "SharingEligibilityRetry" && !manager.PublicSharing.EligibilityFailed))) {
+                advancedTab.IsChecked = true;
+                FocusExperimentalToggle(scrollToToggle: true);
+                return;
+            }
             var urlSelection = sharingFocus?.StartsWith("SharingUrl", StringComparison.Ordinal) == true && Keyboard.FocusedElement is TextBox urlField
                 ? (urlField.Text, urlField.SelectionStart, urlField.SelectionLength)
                 : ((string Text, int SelectionStart, int SelectionLength)?)null;
@@ -189,7 +211,13 @@ public sealed partial class MainWindow : Window {
                         });
                     }
                 }
-                RenderPublicSharing();
+                if (manager.PublicSharing.Enabled) RenderPublicSharing();
+                else {
+                    publicSharingPanel.Children.Clear();
+                    sharingControls.Clear();
+                    publicSharingHeading = null;
+                    sharingNotice = null;
+                }
                 Text("Startup",true);
                 Toggle("Start server when Switchboard opens",manager.Settings.StartServer,(settings,v)=>settings.StartServer=v);
                 StartupRegistration();
@@ -202,9 +230,16 @@ public sealed partial class MainWindow : Window {
                     Button("Start & Continue to Recovery…",StartRecovery,!manager.Busy);
                 if (accountFeedback != null) LiveMessage(accountFeedback,body);
             }else{
+                RenderExperimentalSettings();
                 AdvancedSettings();
                 VersionPinning();
                 Text("Maintenance",true);if(manager.UpdateState is "queued" or "preparing")Button("Cancel Server Update",manager.CancelServerUpdate,manager.Running);if(manager.UpdateState.Length>0)Text(manager.UpdateState);Button("Recover Server Lock…",()=>{if(System.Windows.MessageBox.Show(this,"Archive leftover lock metadata after checking exclusive ownership? Data stays in place.","Recover server lock",MessageBoxButton.OKCancel)==MessageBoxResult.OK)Maintenance.RecoverLock(manager.Settings);return Task.CompletedTask;},!manager.Running&&!manager.Busy);Button("Show Logs and Backups",()=>{manager.ShowLogs();return Task.CompletedTask;});Button("Reinstall Selected Release",manager.InstallAndStart,!manager.Busy);
+            }
+            if (experimentalFocus != null && advanced && IsActive) {
+                var replacement = body.Children.OfType<FrameworkElement>()
+                    .FirstOrDefault(element => AutomationProperties.GetAutomationId(element) == experimentalFocus);
+                if (replacement is { IsEnabled: true }) replacement.Focus();
+                else FocusExperimentalToggle(scrollToToggle: false);
             }
             if (!string.IsNullOrEmpty(sharingFocus) && !advanced) {
                 RestoreSharingFocus(sharingFocus);

@@ -148,6 +148,27 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
         if (tokenFile != null) { File.Delete(tokenFile); tokenFile = null; }
     }
 
+    internal static IEnumerable<string> RecoveryExecutables(string directory) {
+        if (!Directory.Exists(directory)) return [];
+        return Directory.EnumerateFiles(directory, "cloudflared-*.exe")
+            .Concat(Directory.EnumerateFiles(directory, "owned-connector-*.exe"));
+    }
+
+    internal static async Task RetireOwnedExecutable(string executable) {
+        foreach (var candidate in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable))) {
+            using (candidate) {
+                try {
+                    // Hold the original kernel process handle from the path check through termination.
+                    _ = candidate.Handle;
+                    if (candidate.HasExited || !string.Equals(candidate.MainModule?.FileName, executable, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    candidate.Kill();
+                    await candidate.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                } catch (InvalidOperationException) when (candidate.HasExited) { }
+            }
+        }
+    }
+
     internal void MarkVerified() => lost = false;
     public async ValueTask DisposeAsync() => await Stop();
     internal void CloseJob() => job.Dispose();

@@ -77,7 +77,7 @@ public static class AppUpdates {
 #if APP_UPGRADE_FIXTURE
             AppUpgradeFixture.Record("stop-runtime");
 #endif
-            if (!await manager.Stop()) return;
+            if (!await manager.Shutdown()) return;
 #if APP_UPGRADE_FIXTURE
             AppUpgradeFixture.Record("apply");
 #endif

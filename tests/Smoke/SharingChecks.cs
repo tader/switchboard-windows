@@ -25,13 +25,24 @@ internal static class SharingChecks {
                 Source = new Uri("pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.xaml")
             });
             var prefs = new Settings { Configured = true, DataPath = Path.Combine(fixture, "Data"), StatePath = Path.Combine(fixture, "Updater") };
-            using var manager = new Manager(prefs, _ => { });
+            using var manager = new Manager(prefs, _ => { }, fixture);
             var window = new MainWindow(manager) { Width = 460, Height = 500 };
             window.Show();
             window.Activate();
             window.FocusPublicSharing();
             window.UpdateLayout();
             var content = descendants(window).OfType<FrameworkElement>().ToArray();
+            Require(!content.Any(element => AutomationProperties.GetAutomationId(element) == "SharingHeading"),
+                "Public Sharing was visible before opt-in.");
+            var toggle = content.OfType<CheckBox>().Single(element => AutomationProperties.GetAutomationId(element) == "ExperimentalToggle");
+            Require(toggle.IsChecked == false && toggle.IsEnabled, "A fresh profile did not default off.");
+            Require(content.OfType<TextBlock>().Any(label => label.Text == "Enable experimental features to open Public Sharing."),
+                "Blocked navigation did not explain opt-in.");
+            wait(manager.PublicSharing.SetExperimental(true));
+            Require(manager.PublicSharing.AutoRequiresStart, "Opt-in made saved autostart eligible without an explicit Start.");
+            window.FocusPublicSharing();
+            window.UpdateLayout();
+            content = descendants(window).OfType<FrameworkElement>().ToArray();
             var heading = content.Single(element => AutomationProperties.GetAutomationId(element) == "SharingHeading");
             Require(AutomationProperties.GetHeadingLevel(heading) == AutomationHeadingLevel.Level2, "Public sharing lacks a semantic heading.");
             Require(Keyboard.FocusedElement == heading || System.Windows.Input.FocusManager.GetFocusedElement(window) == heading,
@@ -60,7 +71,27 @@ internal static class SharingChecks {
             var cancel = (Button)actions.Children[0];
             var proceed = (Button)actions.Children[1];
             Require(cancel.IsCancel && cancel.IsDefault && !proceed.IsDefault, "The destructive default action was not Cancel.");
+            window.FocusPublicSharing();
+            wait(manager.PublicSharing.SetExperimental(false));
+            window.FocusPublicSharing();
+            window.UpdateLayout();
+            Require(!descendants(window).OfType<FrameworkElement>()
+                .Any(element => AutomationProperties.GetAutomationId(element) == "SharingHeading"),
+                "Opt-out left the experimental section in the focus tree.");
+            wait(manager.PublicSharing.SetExperimental(true));
+            using (var interrupted = new Manager(prefs, _ => { }, fixture)) {
+                Require(!interrupted.PublicSharing.Enabled && interrupted.PublicSharing.Interrupted,
+                    "An interrupted session restored stale consent.");
+            }
+            manager.PublicSharing.FinishSession();
+            using (var relaunched = new Manager(prefs, _ => { }, fixture)) {
+                Require(relaunched.PublicSharing.Enabled && relaunched.PublicSharing.AutoRequiresStart,
+                    "A clean relaunch lost consent or enabled unverified autostart.");
+                relaunched.PublicSharing.FinishSession();
+            }
             window.Hide();
+            wait(CheckStaleConsent(fixture, prefs));
+            wait(CheckUnassignedConnector(fixture));
 
             if (CloudflareHelper.Supported) {
                 using var badDownload = new HttpClient(new InvalidBinary());
@@ -70,6 +101,51 @@ internal static class SharingChecks {
         } finally {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
+        }
+    }
+
+    private static async Task CheckStaleConsent(string fixture, Settings prefs) {
+        var policyFolder = Path.Combine(fixture, "stale-consent");
+        using var prior = new Manager(prefs, _ => { }, policyFolder);
+        await prior.PublicSharing.SetExperimental(true);
+        var file = Path.Combine(policyFolder, "experimental-sharing.json");
+        using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            await prior.PublicSharing.SetExperimental(false);
+            Require(!prior.PublicSharing.Enabled && prior.PublicSharing.SavePending && prior.PublicSharing.ShutdownVerified,
+                "A failed off write kept the gate open or prevented independent retirement.");
+            using var interrupted = new Manager(prefs, _ => { }, policyFolder);
+            Require(interrupted.PublicSharing.Interrupted && !interrupted.PublicSharing.Enabled,
+                "A stale enabled record restored consent after a failed off write.");
+        }
+        await prior.PublicSharing.RetrySaving();
+        Require(!prior.PublicSharing.SavePending, "Saving did not converge after the file became writable.");
+    }
+
+    private static async Task CheckUnassignedConnector(string fixture) {
+        const string name = "owned-connector-aabbccddeeff00112233445566778899.exe";
+        var directory = Path.Combine(fixture, "unrelated");
+        Directory.CreateDirectory(directory);
+        var owned = Path.Combine(fixture, name);
+        var unrelated = Path.Combine(directory, name);
+        var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        File.Copy(cmd, owned);
+        File.Copy(cmd, unrelated);
+        System.Diagnostics.Process Launch(string file) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) {
+            Arguments = "/d /q /k", UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+        })!;
+        using var other = Launch(unrelated);
+        using var orphan = Launch(owned);
+        try {
+            var identity = SharingProcess.Capture(other);
+            Require((identity with { Created = identity.Created - 1 }).Exited(),
+                "The process identity did not reject a reused PID.");
+            await CloudflareHelper.RetireOwnedExecutable(owned);
+            Require(orphan.HasExited && !other.HasExited,
+                "Recovery missed an unassigned connector or stopped a same-named unrelated process.");
+        } finally {
+            if (!other.HasExited) other.Kill();
+            if (!orphan.HasExited) orphan.Kill();
+            await Task.WhenAll(other.WaitForExitAsync(), orphan.WaitForExitAsync());
         }
     }
 
