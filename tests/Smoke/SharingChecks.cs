@@ -1,6 +1,9 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -652,12 +655,68 @@ internal static class SharingChecks {
 
     internal static async Task CheckServingReplacement(Manager manager, SharingProcess original, string childRecord,
         string servingRecord, string cookie) {
-        using var http = new HttpClient();
-        async Task CheckLocalSession() {
-            using var request = new HttpRequestMessage(HttpMethod.Get, manager.Settings.ControlUrl + "/api/me");
+        using var http = new HttpClient(new HttpClientHandler { UseCookies = false });
+        var origin = manager.Settings.ControlUrl;
+        const string allowedName = "recovery-allowed";
+
+        async Task<string> CreateConnection(string name) {
+            using var request = new HttpRequestMessage(HttpMethod.Post, origin + "/api/connections");
             request.Headers.Add("Cookie", cookie);
-            using var result = await http.SendAsync(request);
-            Require(result.StatusCode == HttpStatusCode.OK, "The authenticated local session failed during ownership recovery.");
+            request.Headers.Add("Origin", origin);
+            request.Content = JsonContent.Create(new {
+                service = "http", method = "token", name,
+                config = new { baseUrl = origin, token = "synthetic-provider-only" }
+            });
+            using var response = await http.SendAsync(request);
+            Require(response.IsSuccessStatusCode, "The disposable HTTP connection could not be created.");
+            var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return payload.GetProperty("connection").GetProperty("id").GetString()!;
+        }
+
+        async Task<string> CreateScopedToken(string allowed) {
+            using var request = new HttpRequestMessage(HttpMethod.Post, origin + "/api/tokens");
+            request.Headers.Add("Cookie", cookie);
+            request.Headers.Add("Origin", origin);
+            request.Content = JsonContent.Create(new { name = "recovery-scoped", connectionIds = new[] { allowed } });
+            using var response = await http.SendAsync(request);
+            Require(response.StatusCode == HttpStatusCode.Created, "The disposable scoped token could not be created.");
+            return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("secret").GetString()!;
+        }
+
+        void CheckScopedConnections(JsonElement connections, string allowed, string transport) {
+            Require(connections.ValueKind == JsonValueKind.Array && connections.GetArrayLength() == 1 &&
+                connections[0].GetProperty("id").GetString() == allowed &&
+                connections[0].GetProperty("name").GetString() == allowedName,
+                $"{transport} did not return exactly the connection authorized by the token.");
+        }
+
+        async Task CheckLocalAccess(string allowed, string token) {
+            using var session = new HttpRequestMessage(HttpMethod.Get, origin + "/api/me");
+            session.Headers.Add("Cookie", cookie);
+            using var sessionResult = await http.SendAsync(session);
+            Require(sessionResult.StatusCode == HttpStatusCode.OK, "The authenticated local session failed during ownership recovery.");
+
+            using var api = new HttpRequestMessage(HttpMethod.Get, origin + "/api/connections");
+            api.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var apiResult = await http.SendAsync(api);
+            Require(apiResult.StatusCode == HttpStatusCode.OK, "The scoped API request failed during ownership recovery.");
+            CheckScopedConnections(await apiResult.Content.ReadFromJsonAsync<JsonElement>(), allowed, "API");
+
+            using var mcp = new HttpRequestMessage(HttpMethod.Post, origin + "/mcp");
+            mcp.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            mcp.Headers.Accept.ParseAdd("application/json, text/event-stream");
+            mcp.Content = JsonContent.Create(new {
+                jsonrpc = "2.0", id = 1, method = "tools/call",
+                @params = new { name = "list_connections", arguments = new { } }
+            });
+            using var mcpResult = await http.SendAsync(mcp);
+            Require(mcpResult.StatusCode == HttpStatusCode.OK, "The MCP call failed during ownership recovery.");
+            var reply = await mcpResult.Content.ReadFromJsonAsync<JsonElement>();
+            Require(reply.GetProperty("id").GetInt32() == 1 && !reply.TryGetProperty("error", out _),
+                "MCP did not return a successful correlated response.");
+            var result = reply.GetProperty("result");
+            Require(!result.TryGetProperty("isError", out var error) || !error.GetBoolean(), "The MCP tool returned an error.");
+            CheckScopedConnections(result.GetProperty("structuredContent").GetProperty("items"), allowed, "MCP");
         }
 
         try {
@@ -669,17 +728,21 @@ internal static class SharingChecks {
             await sharing.RetryShutdown();
             Require(sharing.ShutdownPending && !sharing.ShutdownVerified,
                 "Malformed child.json did not keep its independent retirement blocker.");
-            await CheckLocalSession();
+            var allowed = await CreateConnection(allowedName);
+            var excluded = await CreateConnection("recovery-excluded");
+            Require(allowed != excluded, "The disposable connections did not have distinct identities.");
+            var token = await CreateScopedToken(allowed);
+            await CheckLocalAccess(allowed, token);
 
             File.WriteAllText(childRecord, System.Text.Json.JsonSerializer.Serialize(new { pid = original.Pid }));
             await sharing.RetryShutdown();
             Require(sharing.ShutdownVerified && manager.SharingProcessIdentity() == serving && !serving!.Exited(),
                 "Repairing child.json to the exited original did not retire sharing with the same core still serving.");
-            await CheckLocalSession();
+            await CheckLocalAccess(allowed, token);
         } finally {
             File.WriteAllText(childRecord, servingRecord);
         }
-        Console.WriteLine("PASS: native listener identity, malformed and repaired child record, and authenticated local continuity.");
+        Console.WriteLine("PASS: native listener identity, malformed and repaired child record, and browser session, scoped API, and MCP continuity.");
     }
 
     private static System.Diagnostics.Process LaunchCommand(string file) =>
