@@ -5,10 +5,17 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using Switchboard;
 
 internal static class SharingChecks {
     internal static void Run(Action<Task> wait, Func<DependencyObject, IEnumerable<DependencyObject>> descendants) {
+        Require(Thread.CurrentThread.GetApartmentState() == ApartmentState.STA, "The sharing fixture requires STA.");
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        wait(dispatcher.InvokeAsync(() => RunAsync(descendants)).Task.Unwrap());
+    }
+
+    private static async Task RunAsync(Func<DependencyObject, IEnumerable<DependencyObject>> descendants) {
         var fixture = Path.Combine(Path.GetTempPath(), "switchboard-sharing-" + Guid.NewGuid().ToString("N"));
         Settings.PrivateFolder(fixture);
         string? originId = null;
@@ -39,7 +46,7 @@ internal static class SharingChecks {
             Require(toggle.IsChecked == false && toggle.IsEnabled, "A fresh profile did not default off.");
             Require(content.OfType<TextBlock>().Any(label => label.Text == "Enable experimental features to open Public Sharing."),
                 "Blocked navigation did not explain opt-in.");
-            wait(manager.PublicSharing.SetExperimental(true));
+            await manager.PublicSharing.SetExperimental(true);
             Require(manager.PublicSharing.AutoRequiresStart, "Opt-in made saved autostart eligible without an explicit Start.");
             window.FocusPublicSharing();
             window.UpdateLayout();
@@ -82,7 +89,7 @@ internal static class SharingChecks {
                     descendants(window).OfType<TextBlock>().Any(text => text.Text == "Saving experimental features preference…"),
                     "Confirmed shutdown was hidden while the preference was being saved.");
             }
-            wait(optOut);
+            await optOut;
             if (window.IsActive)
                 Require(Keyboard.FocusedElement is CheckBox focused &&
                     AutomationProperties.GetAutomationId(focused) == "ExperimentalToggle",
@@ -91,35 +98,50 @@ internal static class SharingChecks {
             Require(!descendants(window).OfType<FrameworkElement>()
                 .Any(element => AutomationProperties.GetAutomationId(element) == "SharingHeading"),
                 "Opt-out left the experimental section in the focus tree.");
-            wait(manager.PublicSharing.SetExperimental(true));
+            await manager.PublicSharing.SetExperimental(true);
             using (var interrupted = new Manager(prefs, _ => { }, fixture)) {
                 Require(!interrupted.PublicSharing.Enabled && interrupted.PublicSharing.Interrupted,
                     "An interrupted session restored stale consent.");
             }
-            wait(Quit(manager));
+            var preferenceFile = Path.Combine(fixture, "experimental-sharing.json");
+            CheckQuitPolicy(preferenceFile, "before clean quit", sessionOpen: true);
+            await Quit(manager);
+            CheckQuitPolicy(preferenceFile, "after clean quit", sessionOpen: false);
             using (var relaunched = new Manager(prefs, _ => { }, fixture)) {
                 Require(relaunched.PublicSharing.Enabled,
                     $"Clean relaunch lost consent: interrupted={relaunched.PublicSharing.Interrupted}, " +
                     $"savePending={relaunched.PublicSharing.SavePending}, optInFailed={relaunched.PublicSharing.OptInFailed}.");
                 Require(relaunched.PublicSharing.AutoRequiresStart,
                     "Clean relaunch enabled saved autostart without a verified manual Start.");
-                wait(Quit(relaunched));
+                await Quit(relaunched);
             }
             window.Hide();
-            wait(CheckStaleConsent(fixture, prefs, descendants));
-            wait(CheckSaveBeforeShutdown(fixture, descendants));
-            wait(CheckUnassignedConnector(fixture));
+            await CheckStaleConsent(fixture, prefs, descendants);
+            await CheckSaveBeforeShutdown(fixture, descendants);
+            await CheckIncompleteOwner(fixture);
+            await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
 
             if (CloudflareHelper.Supported) {
                 using var badDownload = new HttpClient(new InvalidBinary());
-                wait(CheckInstaller(fixture, badDownload));
+                await CheckInstaller(fixture, badDownload);
             }
             Console.WriteLine("PASS: fixed Stable identity, Public sharing keyboard focus, lifetime and capability disclosure.");
         } finally {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
         }
+    }
+
+    private static void CheckQuitPolicy(string file, string stage, bool sessionOpen) {
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(file));
+        var state = document.RootElement;
+        var enabled = state.GetProperty("Enabled").GetBoolean();
+        var open = state.GetProperty("SessionOpen").GetBoolean();
+        var eligible = state.GetProperty("AutoEligible").GetBoolean();
+        var pending = state.GetProperty("ShutdownPending").GetBoolean();
+        Console.WriteLine($"Sharing policy {stage}: enabled={enabled}, sessionOpen={open}, autoEligible={eligible}, pending={pending}");
+        Require(enabled && open == sessionOpen && !eligible && !pending, $"Unexpected policy {stage}.");
     }
 
     private static async Task Quit(Manager manager) =>
@@ -184,16 +206,31 @@ internal static class SharingChecks {
         var serverLock = Path.Combine(prefs.DataPath, ".server-lock");
         using var original = LaunchCommand(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
         try {
-            File.WriteAllText(serverLock, System.Text.Json.JsonSerializer.Serialize(new { pid = original.Id }));
+            Directory.CreateDirectory(prefs.StatePath);
+            var childFile = Path.Combine(prefs.StatePath, "child.json");
+            File.WriteAllText(childFile, System.Text.Json.JsonSerializer.Serialize(new { pid = original.Id }));
+            File.WriteAllText(serverLock, """{"pid":2147483648}""");
+            using (var unreadable = new Manager(prefs, _ => { }, folder)) {
+                await unreadable.PublicSharing.RetrySaving();
+                await unreadable.PublicSharing.RetryShutdown();
+                Require(unreadable.PublicSharing.ShutdownPending,
+                    "An out-of-range PID did not preserve recovery after local manager startup.");
+            }
+
             using var manager = new Manager(prefs, _ => { }, folder);
             var sharing = manager.PublicSharing;
             await sharing.RetrySaving();
+            File.WriteAllText(serverLock, """{"pid":2147483647}""");
+            await sharing.RetryShutdown();
+            Require(sharing.ShutdownPending && !sharing.ShutdownVerified,
+                "The dead PID in the first record concealed a live core in the second record.");
             manager.Sharing.AcceptStatus(System.Text.Json.JsonSerializer.SerializeToElement(new {
                 @event = "status", ready = true, lifecycle = "open", sharingBridge = new { protocol = 2, priorityStop = true },
                 sharing = new { protocol = 2, priorityStop = true, instance = "replacement", modes = new[] { "stable" },
                     ingress = "loopback-tls", proof = "manager-https-v2" }
             }));
             File.Delete(serverLock);
+            File.Delete(childFile);
             await sharing.RetryShutdown();
             Require(sharing.PreferenceSaved && sharing.ShutdownPending && !sharing.ShutdownVerified,
                 "The fixture did not save off before obtaining shutdown proof.");
@@ -238,6 +275,21 @@ internal static class SharingChecks {
         }
     }
 
+    private static async Task CheckIncompleteOwner(string fixture) {
+        var folder = Path.Combine(fixture, "incomplete-core");
+        var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+        Settings.PrivateFolder(folder);
+        File.WriteAllText(Path.Combine(folder, "experimental-sharing.json"), System.Text.Json.JsonSerializer.Serialize(new {
+            Enabled = true, SessionOpen = true, AutoEligible = true, ShutdownPending = false,
+            Core = "old", Process = new { Pid = Environment.ProcessId }
+        }));
+        using var manager = new Manager(prefs, _ => { }, folder);
+        await manager.PublicSharing.RetrySaving();
+        await manager.PublicSharing.RetryShutdown();
+        Require(!manager.PublicSharing.Enabled && manager.PublicSharing.ShutdownPending &&
+            !manager.PublicSharing.ShutdownVerified, "A missing creation time was treated as process exit.");
+    }
+
     private static async Task CheckUnassignedConnector(string fixture) {
         const string name = "owned-connector-aabbccddeeff00112233445566778899.exe";
         var directory = Path.Combine(fixture, "unrelated");
@@ -247,6 +299,14 @@ internal static class SharingChecks {
         var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
         File.Copy(cmd, owned);
         File.Copy(cmd, unrelated);
+        using (var installation = WindowsRetentionTree.Pin(fixture))
+        using (var pinned = installation.PinImage(name)) {
+            Require(pinned != null, "The connector image was not pinned.");
+            try {
+                File.Move(owned, owned + ".replacement");
+                throw new Exception("A connector image could be replaced during retirement.");
+            } catch (IOException) { }
+        }
         using var other = LaunchCommand(unrelated);
         using var orphan = LaunchCommand(owned);
         try {

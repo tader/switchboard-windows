@@ -7,9 +7,10 @@ internal sealed partial class PublicSharing {
     private readonly ExperimentalSharingPolicy policy;
     private readonly string recoveryRoot;
     private readonly string recoveryData;
-    private SharingProcess? legacyProcess;
+    private readonly HashSet<SharingProcess> legacyProcesses = [];
     private bool legacyOwnerInspected;
-    private readonly bool priorLegacyInspectionFailed;
+    private bool originalIdentityInvalid;
+    private bool legacyEvidenceRequired;
     private bool ingressRetired;
     private bool connectorRetired;
     private long consentEpoch;
@@ -44,15 +45,16 @@ internal sealed partial class PublicSharing {
             RecoveryPathExists(Root) || RecoveryPathExists(Path.Combine(recoveryData, "public-ingress.json"));
         policy = new ExperimentalSharingPolicy(preferenceFolder, legacy);
         var state = policy.State;
-        priorLegacyInspectionFailed = state.LegacyOwnerUnresolved;
+        originalIdentityInvalid = state.OriginalIdentityInvalid;
+        legacyEvidenceRequired = state.LegacyOwnerUnresolved;
         Interrupted = state.SessionOpen;
         ShutdownPending = Interrupted || state.ShutdownPending;
         needsStartupRecovery = ShutdownPending;
         if (ShutdownPending) {
             SavePending = true;
-            legacyProcess = state.LegacyProcess;
-            legacyOwnerInspected = legacyProcess != null;
-            if (state.Process == null && !legacyOwnerInspected && !priorLegacyInspectionFailed) InspectLegacyOwner();
+            if (state.LegacyProcess != null) legacyProcesses.Add(state.LegacyProcess);
+            if (state.LegacyProcesses != null) legacyProcesses.UnionWith(state.LegacyProcesses);
+            if (state.Process == null) InspectLegacyOwners();
         } else if (state.Enabled) {
             Enable(state.AutoEligible);
         }
@@ -102,8 +104,11 @@ internal sealed partial class PublicSharing {
                 ConnectorFile = reconciled ? null : policy.State.ConnectorFile,
                 ConnectorNotBefore = reconciled ? 0 : policy.State.ConnectorNotBefore,
                 ConnectorProcess = reconciled ? null : policy.State.ConnectorProcess,
-                LegacyProcess = reconciled ? null : legacyProcess,
-                LegacyOwnerUnresolved = !reconciled && needsStartupRecovery && policy.State.Process == null && !legacyOwnerInspected
+                LegacyProcess = null,
+                LegacyProcesses = reconciled ? null : legacyProcesses.ToArray(),
+                LegacyOwnerUnresolved = !reconciled && needsStartupRecovery && policy.State.Process == null && !legacyOwnerInspected,
+                OriginalIdentityInvalid = !reconciled && originalIdentityInvalid,
+                UnresolvedOriginalPid = reconciled ? null : policy.State.UnresolvedOriginalPid
             });
             SavePending = false;
             savedOff = PreferenceSaved = true;
@@ -123,7 +128,8 @@ internal sealed partial class PublicSharing {
             if (stopTask is { } running) await running;
             if (!await Stop()) return;
             needsStartupRecovery = false;
-            legacyProcess = null;
+            legacyProcesses.Clear();
+            originalIdentityInvalid = false;
             reconciled = ShutdownVerified = true;
             ShutdownPending = false;
         } finally {
@@ -149,7 +155,7 @@ internal sealed partial class PublicSharing {
         try {
             policy.Write(policy.State with {
                 SessionOpen = false, Core = null, Process = null, Connector = null,
-                ConnectorFile = null, ConnectorNotBefore = 0, ConnectorProcess = null, LegacyProcess = null, LegacyOwnerUnresolved = false
+                ConnectorFile = null, ConnectorNotBefore = 0, ConnectorProcess = null, LegacyProcess = null, LegacyOwnerUnresolved = false, LegacyProcesses = null, OriginalIdentityInvalid = false, UnresolvedOriginalPid = null
             });
         } catch { }
     }
@@ -191,17 +197,28 @@ internal sealed partial class PublicSharing {
             if (Pipe.Instance != state.Core || manager.SharingProcessIdentity() != original)
                 throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
             await Pipe.Request(Mode, "stop");
-        } else if (state.Process == null && needsStartupRecovery) {
-            // A replacement may be ready while the original still owns ingress.
-            // Never use a replacement acknowledgement to resolve unknown legacy ownership.
-            if (!legacyOwnerInspected && !priorLegacyInspectionFailed && !manager.Running) InspectLegacyOwner();
-            if (!legacyOwnerInspected || legacyProcess?.Exited() == false)
-                throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
         }
+        if (needsStartupRecovery && state.Process == null && !legacyOwnerInspected) {
+            InspectLegacyOwners();
+            if (savedOff && legacyProcesses.Any(process => !(state.LegacyProcesses ?? []).Contains(process)))
+                policy.Write(state with { LegacyProcesses = legacyProcesses.ToArray() });
+        }
+        if ((needsStartupRecovery && state.Process == null && !legacyOwnerInspected) ||
+            legacyProcesses.Any(process => !process.Exited()) ||
+            (state.UnresolvedOriginalPid is { } pid && ProcessStillPresent(pid)))
+            throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
         ingressRetired = true;
     }
 
-    private void InspectLegacyOwner() {
+    private static bool ProcessStillPresent(int pid) {
+        try {
+            using var process = Process.GetProcessById(pid);
+            return !process.HasExited;
+        } catch (ArgumentException) { return false; }
+    }
+
+    private void InspectLegacyOwners() {
+        bool complete = true, inspectedOriginalRecord = false;
         foreach (var path in new[] {
             Path.Combine(recoveryData, ".server-lock"),
             Path.Combine(Path.GetDirectoryName(recoveryRoot)!, "child.json")
@@ -209,23 +226,28 @@ internal sealed partial class PublicSharing {
             try {
                 using var stream = File.OpenRead(path);
                 using var entry = System.Text.Json.JsonDocument.Parse(stream);
-                var pid = entry.RootElement.GetProperty("pid").GetInt32();
-                if (pid <= 0) throw new IOException("The original runtime process ID was invalid.");
+                var pid = SharingProcess.ReadPid(entry.RootElement);
+                var timestamp = File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks;
                 using var process = Process.GetProcessById(pid);
+                if (process.HasExited) { inspectedOriginalRecord = true; continue; }
                 var identity = SharingProcess.Capture(process);
-                if (!process.HasExited && identity.Created <= File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks)
-                    legacyProcess = identity;
-                break;
+                if (manager.Running && manager.SharingProcessIdentity() == identity) continue;
+                inspectedOriginalRecord = true;
+                if (identity.Created <= timestamp) legacyProcesses.Add(identity);
             } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
                 continue;
             } catch (ArgumentException) {
-                break; // The PID published by the original owner is no longer present.
+                inspectedOriginalRecord = true; // This PID is gone. Still inspect the other record.
             } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                InvalidOperationException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException or KeyNotFoundException) {
-                return; // Ambiguous ownership stays pending.
+                InvalidOperationException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException) {
+                complete = false;
             }
         }
-        legacyOwnerInspected = true;
+        // A live replacement cannot supply evidence for an earlier uninspectable record.
+        legacyOwnerInspected = complete && (inspectedOriginalRecord || legacyProcesses.Count != 0 ||
+            (!manager.Running && !legacyEvidenceRequired &&
+                (!originalIdentityInvalid || policy.State.UnresolvedOriginalPid != null)));
+        legacyEvidenceRequired |= !complete;
     }
 
     private static bool RecoveryPathExists(string path) {

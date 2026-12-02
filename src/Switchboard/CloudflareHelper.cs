@@ -158,11 +158,13 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
         if (!Regex.IsMatch(name, @"\Aowned-connector-[0-9a-f]{32}\.exe\z"))
             throw new IOException("The recorded connector has an invalid launch name.");
         using var directory = PinRecoveryDirectory(root);
-        var actual = directory?.ChildIdentity(name);
-        if (actual != null && (actual != expectedFile ||
-            (File.GetAttributes(executable) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0))
-            throw new IOException("The recorded connector executable was replaced.");
-        await RetireOwnedExecutable(executable, actual != null, earliestStart, expectedProcess);
+        WindowsRetentionTree.Identity? actual;
+        using (var image = directory?.PinImage(name)) {
+            actual = image?.Id;
+            if (actual != null && actual != expectedFile)
+                throw new IOException("The recorded connector executable was replaced.");
+            await RetireOwnedExecutable(executable, image != null, earliestStart, expectedProcess);
+        }
         if (actual != null) directory!.RemoveFile(name, actual);
     }
 
@@ -170,19 +172,13 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
         using var directory = PinRecoveryDirectory(root);
         var legacy = "cloudflared-" + Version + ".exe";
         foreach (var name in directory?.Names() ?? []) {
-            var executable = Path.Combine(root, name);
-            if (string.Equals(name, legacy, StringComparison.OrdinalIgnoreCase)) {
-                if ((File.GetAttributes(executable) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                    throw new IOException("The legacy connector executable cannot be verified.");
-                await RetireOwnedExecutable(executable, allowTermination: true, legacyConfig: Path.Combine(root, "cloudflared.yml"));
-            } else if (Regex.IsMatch(name, @"\Aowned-connector-[0-9a-f]{32}\.exe\z") &&
-                !string.Equals(executable, recordedLaunch, StringComparison.OrdinalIgnoreCase)) {
+            if (Regex.IsMatch(name, @"\Aowned-connector-[0-9a-f]{32}\.exe\z") &&
+                !string.Equals(Path.Combine(root, name), recordedLaunch, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("A connector launch in this installation has no ownership record.");
-            }
         }
-        // A missing installation image is not evidence that a running legacy connector was retired.
-        if (directory?.ChildIdentity(legacy) == null)
-            await RetireOwnedExecutable(Path.Combine(root, legacy), allowTermination: false, legacyConfig: Path.Combine(root, "cloudflared.yml"));
+        using var image = directory?.PinImage(legacy);
+        await RetireOwnedExecutable(Path.Combine(root, legacy), image != null,
+            legacyConfig: Path.Combine(root, "cloudflared.yml"));
     }
 
     private static WindowsRetentionTree? PinRecoveryDirectory(string root) {

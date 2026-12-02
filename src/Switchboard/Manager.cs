@@ -47,7 +47,7 @@ public sealed class Manager : IDisposable {
     internal SharingProcess? SharingProcessIdentity() {
         var path = Path.Combine(Settings.StatePath, "child.json");
         using var entry = JsonDocument.Parse(File.ReadAllText(path));
-        var pid = entry.RootElement.GetProperty("pid").GetInt32();
+        var pid = SharingProcess.ReadPid(entry.RootElement);
         using var process = Process.GetProcessById(pid);
         if (!job.Owns(process) || process.HasExited || child?.Id == pid) return null;
         return SharingProcess.Capture(process);

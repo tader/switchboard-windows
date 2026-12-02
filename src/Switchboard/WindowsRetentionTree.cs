@@ -180,6 +180,15 @@ internal sealed class WindowsRetentionTree : IDisposable {
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
     }
 
+    internal WindowsRetentionTree? PinImage(string name) {
+        WindowsRetentionTree file;
+        try { file = Child(name, options: 0x40); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        if ((file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0) return file;
+        file.Dispose();
+        throw new IOException("The connector image is not a regular file.");
+    }
+
     internal FileStream OpenRead(string name) => new(OpenRelative(name, 0x100081, 1, 0x40), FileAccess.Read);
     internal FileStream CreateFile(string name) => new(OpenRelative(name, 0x100182, 2, 0x40), FileAccess.Write);
     internal void WriteText(string name, string text) {
