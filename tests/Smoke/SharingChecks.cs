@@ -595,6 +595,48 @@ internal static class SharingChecks {
         }
     }
 
+    internal static SharingProcess SeedRetiredLegacyOwner(string preferenceFolder, Action<Task> wait) {
+        using var original = LaunchCommand(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+        var identity = SharingProcess.Capture(original);
+        original.Kill();
+        wait(original.WaitForExitAsync());
+        new ExperimentalSharingPolicy(preferenceFolder, legacy: false).Write(new SharingConsent(
+            false, true, false, true, null, null, null, LegacyProcesses: [identity], LegacyRecordsInspected: 1));
+        return identity;
+    }
+
+    internal static async Task CheckServingReplacement(Manager manager, SharingProcess original, string childRecord,
+        string servingRecord, string cookie) {
+        using var http = new HttpClient();
+        async Task CheckLocalSession() {
+            using var request = new HttpRequestMessage(HttpMethod.Get, manager.Settings.ControlUrl + "/api/me");
+            request.Headers.Add("Cookie", cookie);
+            using var result = await http.SendAsync(request);
+            Require(result.StatusCode == HttpStatusCode.OK, "The authenticated local session failed during ownership recovery.");
+        }
+
+        try {
+            var serving = manager.SharingProcessIdentity();
+            Require(serving != null && serving != original && !serving.Exited(),
+                "The production identity lookup could not find the serving core while child.json was malformed.");
+            var sharing = manager.PublicSharing;
+            await sharing.RetrySaving();
+            await sharing.RetryShutdown();
+            Require(sharing.ShutdownPending && !sharing.ShutdownVerified,
+                "Malformed child.json did not keep its independent retirement blocker.");
+            await CheckLocalSession();
+
+            File.WriteAllText(childRecord, System.Text.Json.JsonSerializer.Serialize(new { pid = original.Pid }));
+            await sharing.RetryShutdown();
+            Require(sharing.ShutdownVerified && manager.SharingProcessIdentity() == serving && !serving!.Exited(),
+                "Repairing child.json to the exited original did not retire sharing with the same core still serving.");
+            await CheckLocalSession();
+        } finally {
+            File.WriteAllText(childRecord, servingRecord);
+        }
+        Console.WriteLine("PASS: native listener identity, malformed and repaired child record, and authenticated local continuity.");
+    }
+
     private static System.Diagnostics.Process LaunchCommand(string file) =>
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) {
             Arguments = "/d /q /k", UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true

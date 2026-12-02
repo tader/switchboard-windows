@@ -45,12 +45,20 @@ public sealed class Manager : IDisposable {
     internal SharingPipe Sharing { get; }
     internal PublicSharing PublicSharing { get; }
     internal SharingProcess? SharingProcessIdentity() {
-        var path = Path.Combine(Settings.StatePath, "child.json");
-        using var entry = JsonDocument.Parse(File.ReadAllText(path));
-        var pid = SharingProcess.ReadPid(entry.RootElement);
-        using var process = Process.GetProcessById(pid);
-        if (!job.Owns(process) || process.HasExited || child?.Id == pid) return null;
-        return SharingProcess.Capture(process);
+        if (!ServerStarted) return null;
+        SharingProcess? serving = null;
+        foreach (var pid in WindowsTcpListeners.Owners(Settings.Host, Settings.Port).Distinct()) {
+            if (child?.Id == pid) continue;
+            Process process;
+            try { process = Process.GetProcessById(pid); }
+            catch (ArgumentException) { continue; }
+            using (process) {
+                if (process.HasExited || !job.Owns(process)) continue;
+                if (serving != null) return null;
+                serving = SharingProcess.Capture(process);
+            }
+        }
+        return serving;
     }
     private string? observedCore;
     internal bool CoreReplacementConfirmed(string owner) => observedCore != null && observedCore != owner;
