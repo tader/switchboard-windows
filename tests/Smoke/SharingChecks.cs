@@ -119,6 +119,7 @@ internal static class SharingChecks {
             await CheckStaleConsent(fixture, prefs, descendants);
             await CheckSaveBeforeShutdown(fixture, descendants);
             await CheckIncompleteOwner(fixture);
+            await CheckDamagedPolicy(fixture);
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
 
@@ -215,11 +216,20 @@ internal static class SharingChecks {
                 await unreadable.PublicSharing.RetryShutdown();
                 Require(unreadable.PublicSharing.ShutdownPending,
                     "An out-of-range PID did not preserve recovery after local manager startup.");
+                var saved = new ExperimentalSharingPolicy(folder, legacy: false).State;
+                Require(saved.LegacyRecordsPending == 1 && saved.LegacyProcesses?.Single().Pid == original.Id,
+                    "The damaged server lock did not remain independently pending beside the observed child.");
+                Require(PublicSharing.ClassifyLegacyCandidate(saved.LegacyProcesses!.Single(),
+                    () => throw new ArgumentException("The replacement PID has expired.")) == null,
+                    "A failed replacement lookup was treated as evidence that the original exited.");
             }
 
             using var manager = new Manager(prefs, _ => { }, folder);
             var sharing = manager.PublicSharing;
             await sharing.RetrySaving();
+            File.Delete(serverLock);
+            await sharing.RetryShutdown();
+            Require(sharing.ShutdownPending, "A removed record erased unresolved ownership evidence.");
             File.WriteAllText(serverLock, """{"pid":2147483647}""");
             await sharing.RetryShutdown();
             Require(sharing.ShutdownPending && !sharing.ShutdownVerified,
@@ -290,6 +300,28 @@ internal static class SharingChecks {
             !manager.PublicSharing.ShutdownVerified, "A missing creation time was treated as process exit.");
     }
 
+    private static async Task CheckDamagedPolicy(string fixture) {
+        var folder = Path.Combine(fixture, "damaged-policy");
+        Settings.PrivateFolder(folder);
+        var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+        using var current = System.Diagnostics.Process.GetCurrentProcess();
+        var original = SharingProcess.Capture(current);
+        File.WriteAllText(Path.Combine(folder, "experimental-sharing.json"), System.Text.Json.JsonSerializer.Serialize(new {
+            Enabled = true, SessionOpen = true, AutoEligible = true, ShutdownPending = false,
+            Core = "original", Process = original, ConnectorProcess = "invalid",
+            LegacyProcesses = new object[] { original, "invalid" }
+        }));
+        var state = new ExperimentalSharingPolicy(folder, legacy: false).State;
+        Require(state.Process == original && state.Core == "original" &&
+            state.LegacyProcesses?.Single() == original && state.ConnectorEvidenceUnresolved,
+            "An independently valid owner was lost beside malformed optional data.");
+        using var manager = new Manager(prefs, _ => { }, folder);
+        await manager.PublicSharing.RetrySaving();
+        await manager.PublicSharing.RetryShutdown();
+        Require(manager.PublicSharing.ShutdownPending && !manager.PublicSharing.ShutdownVerified,
+            "Missing legacy records were treated as proof for unresolved ownership.");
+    }
+
     private static async Task CheckUnassignedConnector(string fixture) {
         const string name = "owned-connector-aabbccddeeff00112233445566778899.exe";
         var directory = Path.Combine(fixture, "unrelated");
@@ -309,6 +341,7 @@ internal static class SharingChecks {
         }
         using var other = LaunchCommand(unrelated);
         using var orphan = LaunchCommand(owned);
+        bool originalExited = false;
         try {
             var identity = SharingProcess.Capture(other);
             Require((identity with { Created = identity.Created - 1 }).Exited(),
@@ -325,7 +358,23 @@ internal static class SharingChecks {
                 } catch (IOException) { }
                 Require(!orphan.HasExited && !other.HasExited,
                     "Rejected connector ownership modified a process.");
-                await CloudflareHelper.RetireRecordedLaunch(fixture, owned, fileIdentity, 0, null);
+                var retired = await CloudflareHelper.RetireRecordedLaunch(fixture, owned, fileIdentity, 0, null);
+                Require(retired == fileIdentity && orphan.HasExited && !other.HasExited,
+                    "Recovery missed an unassigned connector or stopped a same-named unrelated process.");
+                Console.WriteLine($"Connector before unlink: ownedExited={orphan.HasExited}, unrelatedExited={other.HasExited}");
+                using (File.Open(owned, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    try {
+                        CloudflareHelper.RemoveRetiredLaunch(fixture, owned, retired!);
+                        throw new Exception("Unlink ignored a missing delete share.");
+                    } catch (IOException) { }
+                    Require(File.Exists(owned), "Failed unlink lost the recorded image.");
+                }
+                originalExited = true;
+                orphan.Close(); // Release the fixture's independent process handle after recording its outcome.
+                var retry = await CloudflareHelper.RetireRecordedLaunch(fixture, owned, fileIdentity, 0, null);
+                CloudflareHelper.RemoveRetiredLaunch(fixture, owned, retry!);
+                Require(!File.Exists(owned) && !other.HasExited,
+                    "Cleanup did not converge after exit, or affected the unrelated process.");
             }
             var invalidRoot = Path.Combine(fixture, "invalid-root");
             File.WriteAllText(invalidRoot, "An inspection error cannot be reported as retirement.");
@@ -333,12 +382,11 @@ internal static class SharingChecks {
                 await CloudflareHelper.RetireLegacyConnectors(invalidRoot, null);
                 throw new Exception("Recovery treated an invalid connector directory as an empty one.");
             } catch (IOException) { }
-            Require(orphan.HasExited && !other.HasExited,
-                "Recovery missed an unassigned connector or stopped a same-named unrelated process.");
         } finally {
             if (!other.HasExited) other.Kill();
-            if (!orphan.HasExited) orphan.Kill();
-            await Task.WhenAll(other.WaitForExitAsync(), orphan.WaitForExitAsync());
+            if (!originalExited && !orphan.HasExited) orphan.Kill();
+            await other.WaitForExitAsync();
+            if (!originalExited) await orphan.WaitForExitAsync();
         }
     }
 

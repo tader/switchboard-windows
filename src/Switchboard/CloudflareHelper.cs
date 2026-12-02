@@ -149,23 +149,35 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
         if (tokenFile != null) { File.Delete(tokenFile); tokenFile = null; }
     }
 
-    internal static async Task RetireRecordedLaunch(string root, string executable,
+    internal static async Task<WindowsRetentionTree.Identity?> RetireRecordedLaunch(string root, string executable,
         WindowsRetentionTree.Identity? expectedFile, long earliestStart, SharingProcess? expectedProcess) {
-        if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(executable)), Path.GetFullPath(root),
-                StringComparison.OrdinalIgnoreCase))
+        var name = RecordedLaunchName(root, executable);
+        using var directory = PinRecoveryDirectory(root);
+        using var image = directory?.PinImage(name);
+        if (image != null && image.Id != expectedFile)
+            throw new IOException("The recorded connector executable was replaced.");
+        await RetireOwnedExecutable(executable, image?.Id, earliestStart, expectedProcess);
+        return image?.Id;
+    }
+
+    internal static void RemoveRetiredLaunch(string root, string executable, WindowsRetentionTree.Identity image) {
+        var name = RecordedLaunchName(root, executable);
+        using var directory = PinRecoveryDirectory(root);
+        directory?.RemoveFile(name, image, retiredImage: true);
+    }
+
+    private static string RecordedLaunchName(string root, string executable) {
+        var parent = Path.GetDirectoryName(Path.GetFullPath(executable))!;
+        if (!string.Equals(parent, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The recorded connector is outside this installation.");
+        using var installation = PinRecoveryDirectory(root);
+        using var recordedDirectory = PinRecoveryDirectory(parent);
+        if (installation?.Id != recordedDirectory?.Id)
             throw new IOException("The recorded connector is outside this installation.");
         var name = Path.GetFileName(executable);
         if (!Regex.IsMatch(name, @"\Aowned-connector-[0-9a-f]{32}\.exe\z"))
             throw new IOException("The recorded connector has an invalid launch name.");
-        using var directory = PinRecoveryDirectory(root);
-        WindowsRetentionTree.Identity? actual;
-        using (var image = directory?.PinImage(name)) {
-            actual = image?.Id;
-            if (actual != null && actual != expectedFile)
-                throw new IOException("The recorded connector executable was replaced.");
-            await RetireOwnedExecutable(executable, image != null, earliestStart, expectedProcess);
-        }
-        if (actual != null) directory!.RemoveFile(name, actual);
+        return name;
     }
 
     internal static async Task RetireLegacyConnectors(string root, string? recordedLaunch) {
@@ -177,7 +189,7 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
                 throw new IOException("A connector launch in this installation has no ownership record.");
         }
         using var image = directory?.PinImage(legacy);
-        await RetireOwnedExecutable(Path.Combine(root, legacy), image != null,
+        await RetireOwnedExecutable(Path.Combine(root, legacy), image?.Id,
             legacyConfig: Path.Combine(root, "cloudflared.yml"));
     }
 
@@ -186,7 +198,7 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
     }
 
-    private static async Task RetireOwnedExecutable(string executable, bool allowTermination,
+    private static async Task RetireOwnedExecutable(string executable, WindowsRetentionTree.Identity? expectedImage,
         long earliestStart = 0, SharingProcess? expectedProcess = null, string? legacyConfig = null) {
         foreach (var candidate in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable))) {
             using (candidate) {
@@ -197,8 +209,13 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
                     var image = candidate.MainModule?.FileName ?? throw new IOException("A connector process could not be inspected.");
                     if (!string.Equals(image, executable, StringComparison.OrdinalIgnoreCase)) continue;
                     if (legacyConfig != null && !HasLegacyCommand(candidate.Handle, legacyConfig)) continue;
+                    using var candidateDirectory = PinRecoveryDirectory(Path.GetDirectoryName(image)!);
+                    using var candidateImage = candidateDirectory?.PinImage(Path.GetFileName(image));
+                    if (candidateImage == null || expectedImage == null)
+                        throw new IOException("The connector image identity could not be verified.");
+                    if (candidateImage.Id != expectedImage) continue;
                     var identity = SharingProcess.Capture(candidate);
-                    if (!allowTermination || identity.Created < earliestStart ||
+                    if (identity.Created < earliestStart ||
                         (expectedProcess != null && expectedProcess != identity))
                         throw new IOException("A running connector could not be matched to the recorded launch.");
                     candidate.Kill();
