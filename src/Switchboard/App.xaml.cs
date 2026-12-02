@@ -6,6 +6,7 @@ public partial class App : System.Windows.Application {
     private readonly CancellationTokenSource activationStop=new();
     private Mutex? mutex;
     private TrayPresentation? tray;
+    internal static string ProfileWriterName(string userSid) => @"Global\Switchboard-" + userSid;
     private Manager? manager;
     private MainWindow? settings;
     private readonly System.Windows.Threading.DispatcherTimer updateTimer = new() { Interval = TimeSpan.FromDays(1) };
@@ -19,8 +20,10 @@ public partial class App : System.Windows.Application {
         Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         ThemeMode=System.Windows.ThemeMode.System;
         base.OnStartup(e);
-        mutex = new Mutex(true, "Local\\Switchboard-" + System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value, out var first);
-        var pipeName="Switchboard-activate-"+System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+        var userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+        // Hold one writer for this per-user profile across all Windows logon sessions.
+        mutex = new Mutex(true, ProfileWriterName(userSid), out var first);
+        var pipeName="Switchboard-activate-"+userSid;
         if (!first) {try{using var pipe=new System.IO.Pipes.NamedPipeClientStream(".",pipeName,System.IO.Pipes.PipeDirection.Out);pipe.Connect(2000);pipe.Write(System.Text.Encoding.UTF8.GetBytes("show-settings"));}catch(System.IO.IOException){}catch(TimeoutException){}Shutdown();return;}
 
 #if APP_UPGRADE_FIXTURE
@@ -44,7 +47,9 @@ public partial class App : System.Windows.Application {
         var menu = tray.Menu;
         Forms.ToolStripItem Add(string title, Action action) => menu.Items.Add(title, null, (_, _) => Dispatcher.Invoke(action));
         Add("Settings…", ShowSettings);
-        Add("Public sharing…", () => { ShowSettings(); settings!.FocusPublicSharing(); });
+        var sharingItem = Add("Public Sharing (Experimental)…", () => { ShowSettings(); settings!.FocusPublicSharing(); });
+        sharingItem.AccessibleName = "Public Sharing (Experimental)";
+        sharingItem.Available = manager.PublicSharing.Enabled;
         var openItem=Add("Open Switchboard", manager.Open);
         var startItem=Add("Start", async () => await StartFromTray());
         var stopItem=Add("Stop", async () => await manager.Stop());
@@ -52,6 +57,10 @@ public partial class App : System.Windows.Application {
         Add("Show Logs", manager.ShowLogs);
         Add("Quit Switchboard", async () => { if (await manager.Shutdown()) Shutdown(); });
         menu.Opening+=(_,_)=>{
+            sharingItem.Available = manager.PublicSharing.Enabled;
+            var oldImage = sharingItem.Image;
+            sharingItem.Image = global::Switchboard.MainWindow.ExperimentalMenuIcon(menu.ForeColor);
+            oldImage?.Dispose();
             openItem.Enabled=manager.ServerStarted;
             startItem.Enabled=!manager.Running&&!manager.Busy;
             stopItem.Enabled=manager.Running&&!manager.Busy;
@@ -61,6 +70,7 @@ public partial class App : System.Windows.Application {
             if (manager.ServerStarted) manager.Open(); else ShowSettings();
         }));
         manager.Changed += () => Dispatcher.Invoke(() => {
+            sharingItem.Available = manager.PublicSharing.Enabled;
             tray.Update(manager.ServerStatus,manager.Attention);
             settings?.Refresh();
         });
@@ -74,6 +84,7 @@ public partial class App : System.Windows.Application {
         }
         manager.Changed += RecordRuntimeReady;
 #endif
+        manager.PublicSharing.BeginRecovery();
         if (manager.Settings.Configured && manager.Settings.StartServer) _ = manager.Start();
     }
     private Task StartFromTray() => settings?.StartServer() ?? manager!.Start();

@@ -17,10 +17,15 @@ public sealed partial class MainWindow {
     private readonly Dictionary<string, FrameworkElement> sharingControls = new(StringComparer.Ordinal);
     private string? sharingNotice;
     private string? lastSharingStatus;
+    private long announcedEligibilityFailure;
     private string setupAccount = "";
     private string setupZone = "";
 
     internal void FocusPublicSharing() {
+        if (!manager.PublicSharing.Enabled) {
+            FocusExperimental("Enable experimental features to open Public Sharing.");
+            return;
+        }
         generalTab.IsChecked = true;
         Refresh();
         if (publicSharingHeading is { } heading) {
@@ -39,11 +44,12 @@ public sealed partial class MainWindow {
 
     private void RenderPublicSharing() {
         var sharing = manager.PublicSharing;
+        var epoch = sharing.ConsentEpoch;
         var panel = publicSharingPanel;
         panel.Children.Clear();
         sharingControls.Clear();
         body.Children.Add(panel);
-        var heading = SharingText("Public sharing", panel);
+        var heading = SharingText("Public Sharing", panel);
         heading.Focusable = true;
         heading.FontSize = 20;
         heading.FontWeight = FontWeights.SemiBold;
@@ -51,6 +57,21 @@ public sealed partial class MainWindow {
         AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
         Register(heading, "SharingHeading");
         publicSharingHeading = heading;
+        AutomationProperties.SetName(heading, "Public Sharing, experimental");
+        AddExperimentalBadge(panel);
+        if (sharing.AutoRequiresStart) {
+            if (sharing.EligibilityFailed) {
+                var announce = IsActive && announcedEligibilityFailure != sharing.EligibilityFailureEpisode;
+                if (announce) announcedEligibilityFailure = sharing.EligibilityFailureEpisode;
+                LiveMessage("Public sharing started. Automatic start will stay off until Switchboard can save your preference.",
+                    panel, announce);
+                var retry = Button("Retry saving", () => {
+                    if (sharing.Allows(epoch)) sharing.RetryEligibility();
+                    return Task.CompletedTask;
+                }, parent: panel);
+                Register(retry, "SharingEligibilityRetry");
+            } else SharingText("Select Start to share. Saved automatic start settings resume after sharing starts successfully.", panel);
+        }
 
         var status = sharing.Status;
         LiveMessage(status, panel, announce: status != lastSharingStatus);
@@ -79,7 +100,8 @@ public sealed partial class MainWindow {
 
         if (sharing.InUse) {
             AddAction("SharingStop", status.StartsWith("Stopping", StringComparison.Ordinal) ? "Stopping…" : "Stop sharing",
-                async () => { if (await sharing.Stop()) sharingNotice = "Automatic start resumes next time you open Switchboard."; },
+                async () => { if (await sharing.Stop() && sharing.Allows(epoch) && !sharing.AutoRequiresStart)
+                        sharingNotice = "Automatic start resumes next time you open Switchboard."; },
                 sharing.CanStop);
             if (sharing.CanSwitch)
                 AddAction("SharingSwitch", "Change link type…", async () => {
@@ -89,15 +111,17 @@ public sealed partial class MainWindow {
                         : "Your Stable Link address stays reserved. It is offline until you switch back and start it.";
                     if (!ConfirmSharing("Change link type", "Switching stops sharing and disconnects active users. Update Web UI bookmarks, API base URLs, MCP client settings and any provider callback URLs that use the old address.\n\n" + consequence, "Stop and switch", safeDefault: true)) return;
                     if (!ChooseSwitchAutostart(next, out var clear)) return;
-                    if (await sharing.Stop()) {
+                    if (sharing.Allows(epoch) && await sharing.Stop() && sharing.Allows(epoch)) {
                         sharingNotice = null;
                         sharing.Select(next, clear);
                     }
                 }, sharing.CanStop);
         } else if (!instant && sharing.Reservation?.Current.Record == null) {
-            AddAction("SharingStart", "Set up Stable Link…", SetupStableSharing, sharing.Available);
+            AddAction("SharingStart", "Set up Stable Link…",
+                () => sharing.Allows(epoch) ? SetupStableSharing() : Task.CompletedTask, sharing.Available);
         } else {
             AddAction("SharingStart", instant ? "Start Instant Link" : "Start Stable Link", async () => {
+                if (!sharing.Allows(epoch)) return;
                 sharingNotice = null;
                 await sharing.Start();
             }, sharing.CanStart);
@@ -108,8 +132,9 @@ public sealed partial class MainWindow {
             AddAction("SharingRegenerate", pendingCleanup ? "Retry Cloudflare cleanup…" : "Regenerate…", async () => {
                 if (!pendingCleanup && !ConfirmSharing("Regenerate link",
                     "Replacing this address retires the previous URL. Update Web UI bookmarks, API base URLs, MCP client settings and provider callback URLs that use it.", "Regenerate", safeDefault: true)) return;
+                if (!sharing.Allows(epoch)) return;
                 if (instant) await sharing.Regenerate(null);
-                else if (ReadSharingToken(pendingCleanup ? "Retry Cloudflare cleanup" : "Regenerate Stable Link") is { } token)
+                else if (ReadSharingToken(pendingCleanup ? "Retry Cloudflare cleanup" : "Regenerate Stable Link") is { } token && sharing.Allows(epoch))
                     await sharing.Regenerate(token);
             }, sharing.Available);
         }
@@ -129,6 +154,7 @@ public sealed partial class MainWindow {
             Margin = new Thickness(0,8,0,6)
         };
         auto.Click += (_, _) => {
+            if (!sharing.Allows(epoch)) return;
             try { sharingNotice = null; sharing.SetAuto(auto.IsChecked == true); }
             catch { sharingNotice = "Could not save automatic start. Try again."; Refresh(); }
         };
@@ -148,14 +174,14 @@ public sealed partial class MainWindow {
             Register(button, "SharingMode" + mode);
             options.Children.Add(button);
             button.Click += (_, _) => {
-                try { SelectSharing(mode); }
+                try { if (sharing.Allows(epoch)) SelectSharing(mode, epoch); }
                 catch { sharingNotice = "Could not save link type. Try again."; }
                 Refresh();
             };
         }
 
         void AddAction(string id, string label, Func<Task> command, bool enabled) =>
-            Register(Button(label, command, enabled, panel), id);
+            Register(Button(label, () => sharing.Allows(epoch) ? command() : Task.CompletedTask, enabled, panel), id);
 
         void AddUrl(string label, string value, Func<SharingLinks, string> current) {
             var caption = SharingText(label, panel);
@@ -172,7 +198,7 @@ public sealed partial class MainWindow {
             feedback.Visibility = Visibility.Collapsed;
             AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
             copy.Click += (_, _) => {
-                if (sharing.Links is not { } verified || current(verified) != value) return;
+                if (!sharing.Allows(epoch) || sharing.Links is not { } verified || current(verified) != value) return;
                 var copied = TryCopySharingUrl(field, System.Windows.Clipboard.SetText);
                 feedback.Text = copied ? label + " URL copied."
                     : "Couldn’t copy the URL. The full URL is selected. Press Ctrl+C to copy it manually.";
@@ -199,10 +225,10 @@ public sealed partial class MainWindow {
         }
     }
 
-    private void SelectSharing(string mode) {
+    private void SelectSharing(string mode, long epoch) {
         var sharing = manager.PublicSharing;
         if (mode == sharing.Mode) return;
-        if (!ChooseSwitchAutostart(mode, out var clear)) return;
+        if (!ChooseSwitchAutostart(mode, out var clear) || !sharing.Allows(epoch)) return;
         sharingNotice = null;
         sharing.Select(mode, clear);
     }
@@ -290,6 +316,8 @@ public sealed partial class MainWindow {
 
     private async Task SetupStableSharing() {
         var sharing = manager.PublicSharing;
+        var epoch = sharing.ConsentEpoch;
+        if (!sharing.Allows(epoch)) return;
         var (dialog, panel) = SharingDialog("Set up Stable Link");
         var account = new TextBox { Text = sharing.Reservation?.Account ?? setupAccount, MaxLength = 32 };
         var zone = new TextBox { Text = sharing.Reservation?.Zone ?? setupZone, MaxLength = 32 };
@@ -319,7 +347,7 @@ public sealed partial class MainWindow {
                 var accountValue = account.Text;
                 var zoneValue = zone.Text;
                 var found = await sharing.VerifyDomain(accountValue, zoneValue, value, cancellation);
-                if (!dialog.IsVisible) return;
+                if (!dialog.IsVisible || !sharing.Allows(epoch)) return;
                 setupAccount = accountValue;
                 setupZone = zoneValue;
                 domain = found;
@@ -334,9 +362,9 @@ public sealed partial class MainWindow {
         });
         var confirmed = dialog.ShowDialog() == true;
         input.Clear();
-        if (confirmed && domain != null && secret != null &&
+        if (confirmed && sharing.Allows(epoch) && domain != null && secret != null &&
             ConfirmSharing("Confirm Cloudflare domain",
-                $"Domain · {domain}\n\nSwitchboard creates a tunnel and reserves a generated address on this domain.", "Set up Stable Link"))
+                $"Domain · {domain}\n\nSwitchboard creates a tunnel and reserves a generated address on this domain.", "Set up Stable Link") && sharing.Allows(epoch))
             await sharing.Setup(setupAccount, setupZone, secret, domain);
     }
 }

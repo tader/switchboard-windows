@@ -24,6 +24,7 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
     internal static bool Installed(string directory) => File.Exists(Path.Combine(directory, "cloudflared-" + Version + ".exe"));
     internal bool Alive => process is { HasExited: false } && !conflict;
     internal bool Lost => lost;
+    internal SharingProcess? ProcessIdentity => process == null ? null : SharingProcess.Capture(process);
     internal Task<string> Origin => announcement.Task;
 
     internal static async Task<string> Install(string directory, CancellationToken cancellation, HttpClient? download = null) {
@@ -146,6 +147,115 @@ internal sealed class CloudflareHelper : IAsyncDisposable {
             process = null;
         }
         if (tokenFile != null) { File.Delete(tokenFile); tokenFile = null; }
+    }
+
+    internal static async Task<WindowsRetentionTree.Identity?> RetireRecordedLaunch(string root, string executable,
+        WindowsRetentionTree.Identity? expectedFile, long earliestStart, SharingProcess? expectedProcess) {
+        var name = RecordedLaunchName(root, executable);
+        using var directory = PinRecoveryDirectory(root);
+        using var image = directory?.PinImage(name);
+        if (image != null && image.Id != expectedFile)
+            throw new IOException("The recorded connector executable was replaced.");
+        await RetireOwnedExecutable(executable, image?.Id, earliestStart, expectedProcess);
+        return image?.Id;
+    }
+
+    internal static void RemoveRetiredLaunch(string root, string executable, WindowsRetentionTree.Identity image) {
+        var name = RecordedLaunchName(root, executable);
+        using var directory = PinRecoveryDirectory(root);
+        directory?.RemoveFile(name, image, retiredImage: true);
+    }
+
+    private static string RecordedLaunchName(string root, string executable) {
+        var parent = Path.GetDirectoryName(Path.GetFullPath(executable))!;
+        if (!string.Equals(parent, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The recorded connector is outside this installation.");
+        using var installation = PinRecoveryDirectory(root);
+        using var recordedDirectory = PinRecoveryDirectory(parent);
+        if (installation?.Id != recordedDirectory?.Id)
+            throw new IOException("The recorded connector is outside this installation.");
+        var name = Path.GetFileName(executable);
+        if (!Regex.IsMatch(name, @"\Aowned-connector-[0-9a-f]{32}\.exe\z"))
+            throw new IOException("The recorded connector has an invalid launch name.");
+        return name;
+    }
+
+    internal static async Task RetireLegacyConnectors(string root, string? recordedLaunch) {
+        using var directory = PinRecoveryDirectory(root);
+        var legacy = "cloudflared-" + Version + ".exe";
+        foreach (var name in directory?.Names() ?? []) {
+            if (Regex.IsMatch(name, @"\Aowned-connector-[0-9a-f]{32}\.exe\z") &&
+                !string.Equals(Path.Combine(root, name), recordedLaunch, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("A connector launch in this installation has no ownership record.");
+        }
+        using var image = directory?.PinImage(legacy);
+        await RetireOwnedExecutable(Path.Combine(root, legacy), image?.Id,
+            legacyConfig: Path.Combine(root, "cloudflared.yml"));
+    }
+
+    private static WindowsRetentionTree? PinRecoveryDirectory(string root) {
+        try { return WindowsRetentionTree.Pin(root); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    private static async Task RetireOwnedExecutable(string executable, WindowsRetentionTree.Identity? expectedImage,
+        long earliestStart = 0, SharingProcess? expectedProcess = null, string? legacyConfig = null) {
+        foreach (var candidate in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable))) {
+            using (candidate) {
+                try {
+                    // Hold the original kernel process handle from the path check through termination.
+                    _ = candidate.Handle;
+                    if (candidate.HasExited) continue;
+                    var image = candidate.MainModule?.FileName ?? throw new IOException("A connector process could not be inspected.");
+                    if (!string.Equals(image, executable, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (legacyConfig != null && !HasLegacyCommand(candidate.Handle, legacyConfig)) continue;
+                    using var candidateDirectory = PinRecoveryDirectory(Path.GetDirectoryName(image)!);
+                    using var candidateImage = candidateDirectory?.PinImage(Path.GetFileName(image));
+                    if (candidateImage == null || expectedImage == null)
+                        throw new IOException("The connector image identity could not be verified.");
+                    if (candidateImage.Id != expectedImage) continue;
+                    var identity = SharingProcess.Capture(candidate);
+                    if (identity.Created < earliestStart ||
+                        (expectedProcess != null && expectedProcess != identity))
+                        throw new IOException("A running connector could not be matched to the recorded launch.");
+                    candidate.Kill();
+                    await candidate.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                } catch (InvalidOperationException) when (candidate.HasExited) { }
+            }
+        }
+        if (expectedProcess?.Exited() == false)
+            throw new IOException("The recorded connector process has not exited.");
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr process, int kind, IntPtr output, int size, out int required);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    private static bool HasLegacyCommand(IntPtr process, string config) {
+        const int commandLineInformation = 60;
+        NtQueryInformationProcess(process, commandLineInformation, IntPtr.Zero, 0, out var size);
+        if (size <= 0 || size > 128 * 1024) throw new IOException("The legacy connector command could not be inspected.");
+        var memory = Marshal.AllocHGlobal(size);
+        try {
+            if (NtQueryInformationProcess(process, commandLineInformation, memory, size, out _) < 0)
+                throw new IOException("The legacy connector command could not be inspected.");
+            var length = (ushort)Marshal.ReadInt16(memory);
+            var buffer = Marshal.ReadIntPtr(memory, IntPtr.Size);
+            var offset = buffer.ToInt64() - memory.ToInt64();
+            if (length % 2 != 0 || offset < 0 || offset > size - length)
+                throw new IOException("The legacy connector command was invalid.");
+            var command = Marshal.PtrToStringUni(buffer, length / 2)!;
+            var arguments = CommandLineToArgvW(command, out var count);
+            if (arguments == IntPtr.Zero) throw new IOException("The legacy connector command was invalid.");
+            try {
+                string? Arg(int index) => Marshal.PtrToStringUni(Marshal.ReadIntPtr(arguments, index * IntPtr.Size));
+                return count >= 4 && Arg(1) == "tunnel" && Arg(2) == "--config" &&
+                    string.Equals(Arg(3), config, StringComparison.OrdinalIgnoreCase);
+            } finally { LocalFree(arguments); }
+        } finally { Marshal.FreeHGlobal(memory); }
     }
 
     internal void MarkVerified() => lost = false;

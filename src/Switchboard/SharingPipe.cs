@@ -99,7 +99,7 @@ internal sealed class SharingPipe(Func<object, CancellationToken, Task> send) {
                     throw new StableEndpointRecoveryException();
                 throw new IOException("Public Sharing could not complete the request. Retry when Switchboard is idle.");
             }
-            if (operation == "stop" && (ReadString(reply, "state") != "off" ||
+            if (operation == "stop" && (ReadString(reply, "instance") != current || ReadString(reply, "state") != "off" ||
                 Field(reply, "urls").ValueKind != JsonValueKind.Undefined))
                 throw new IOException("Switchboard could not confirm that public access is off.");
             return reply;

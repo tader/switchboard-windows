@@ -46,7 +46,7 @@ var requestId = startMessage.GetProperty("requestId").GetString();
 pipe.AcceptResult(Json(new { requestId, sharingBridge = bridge, state = "online" }));
 await Reject<OperationCanceledException>(start);
 requestId = stopMessage.GetProperty("requestId").GetString();
-pipe.AcceptResult(Json(new { requestId, sharingBridge = bridge, state = "off" }));
+pipe.AcceptResult(Json(new { requestId, sharingBridge = bridge, instance = "one", state = "off" }));
 Require((await stop).GetProperty("state").GetString() == "off", "Stop lost its acknowledgement.");
 
 var recovery = pipe.Request("stable", "prepare");
@@ -67,6 +67,19 @@ var unconfirmedStop = pipe.Request("stable", "stop");
 requestId = outbound.Dequeue().GetProperty("requestId").GetString();
 pipe.AcceptResult(Json(new { requestId, sharingBridge = bridge, state = "suspended" }));
 await Reject<IOException>(unconfirmedStop);
+
+foreach (var badReply in new object[] {
+    new { instance = "one", state = "off" },
+    new { instance = "two", state = "off", urls = new { web = "https://example.test/" } }
+}) {
+    var mismatch = pipe.Request("stable", "stop");
+    requestId = outbound.Dequeue().GetProperty("requestId").GetString();
+    var fields = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(Json(badReply))!;
+    fields["requestId"] = Json(requestId!);
+    fields["sharingBridge"] = Json(bridge);
+    pipe.AcceptResult(Json(fields));
+    await Reject<IOException>(mismatch);
+}
 
 var disconnected = pipe.Request("stable", "status");
 pipe.Reset();

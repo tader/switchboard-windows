@@ -322,7 +322,10 @@ class Program {
                 var socket=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);socket.Start();var port=((System.Net.IPEndPoint)socket.LocalEndpoint).Port;socket.Stop();
                 var owned=new Settings{DataPath=Path.Combine(root,"OwnedData"),StatePath=Path.Combine(root,"OwnedState"),RuntimePath=Path.GetFullPath(args[1]),Configured=true,Port=port,BrowserUrl=$"http://127.0.0.1:{port}"};
                 Directory.CreateDirectory(owned.DataPath);
-                using var local=new Manager(owned);string? setup=null;local.AccountBrowserOpener=value=>setup=value;
+                var sharingProfile = Path.Combine(root, "OwnedSharingPolicy");
+                var originalOwner = SharingChecks.SeedRetiredLegacyOwner(sharingProfile, Wait);
+                using var local=new Manager(owned, _ => { }, sharingProfile);
+                string? setup=null;local.AccountBrowserOpener=value=>setup=value;
                 Wait(local.Start());
                 Wait(Task.Run(async()=>{var until=DateTime.UtcNow.AddSeconds(90);while(!local.Status.StartsWith("Running")){if(local.Error!=null)throw new Exception(local.Error);if(DateTime.UtcNow>until)throw new Exception("Native startup timed out");await Task.Delay(100);}}));
                 Require(setup?.Contains("/invite#")==true,"Initial setup link not received over private pipes");
@@ -334,6 +337,10 @@ class Program {
                     Require(HasText(setupWindow,"Server · Running on this PC") && HasButton(setupWindow,"Continue Account Setup…"),"Running setup controls missing");
                     Require(!HasButton(setupWindow,"Recover Password…"),"Recovery appeared before account setup");
                 } finally { setupWindow.Hide(); }
+                var childRecord = Path.Combine(owned.StatePath, "child.json");
+                var servingRecord = File.ReadAllText(childRecord);
+                File.WriteAllText(childRecord, """{"pid":"unreadable"}""");
+                string localCookie;
                 using(var http=new System.Net.Http.HttpClient())
                 using(var request=new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post,owned.BrowserUrl+"/api/auth/invite")) {
                     request.Headers.Add("Origin",owned.BrowserUrl);
@@ -346,6 +353,7 @@ class Program {
                     Wait(response);
                     using var accepted=response.Result;
                     Require(accepted.IsSuccessStatusCode,"Synthetic administrator creation failed");
+                    localCookie = accepted.Headers.GetValues("Set-Cookie").First(value => value.Contains("switchboard_session=", StringComparison.Ordinal)).Split(';')[0];
                 }
                 Wait(Task.Run(async()=>{
                     var until=DateTime.UtcNow.AddSeconds(15);
@@ -354,6 +362,8 @@ class Program {
                         await Task.Delay(100);
                     }
                 }));
+                Wait(System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeAsync(() =>
+                    SharingChecks.CheckServingReplacement(local, originalOwner, childRecord, servingRecord, localCookie)).Task.Unwrap());
                 var readyWindow=new MainWindow(local,store,true);
                 readyWindow.Show();
                 try {

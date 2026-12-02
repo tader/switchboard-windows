@@ -137,7 +137,7 @@ internal sealed class WindowsRetentionTree : IDisposable {
     }
 
     // A verified metadata file is never passed to the recursive payload walker.
-    internal void RemoveFile(string name, Identity expected) {
+    internal void RemoveFile(string name, Identity expected, bool retiredImage = false) {
         var path = ChildPath(name);
         BeforeOpen?.Invoke(path);
         WindowsRetentionTree child;
@@ -146,15 +146,15 @@ internal sealed class WindowsRetentionTree : IDisposable {
         using (child) {
             if ((child.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || child.Id != expected)
                 throw new IOException("The verified metadata file was replaced; the replacement was preserved.");
-            child.DeleteOpened();
+            child.DeleteOpened(retiredImage);
         }
         Removed?.Invoke(path);
     }
 
-    private void DeleteOpened() {
-        // FileDispositionInfoEx: DELETE | IGNORE_READONLY_ATTRIBUTE, without POSIX
-        // bypasses. Sharing violations remain retryable, including mapped runtimes.
-        uint flags = 0x11;
+    private void DeleteOpened(bool retiredImage = false) {
+        // Only a connector whose process exit was verified may unlink a residual image section.
+        // Opening the same file with DELETE access still honors sharing restrictions.
+        uint flags = retiredImage ? 0x13u : 0x11u;
         if (!SetFileInformationByHandle(handle, 21, ref flags, 4)) throw Error(Path);
     }
 
@@ -178,6 +178,15 @@ internal sealed class WindowsRetentionTree : IDisposable {
     internal Identity? ChildIdentity(string name) {
         try { using var child = Child(name); return child.Id; }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    internal WindowsRetentionTree? PinImage(string name) {
+        WindowsRetentionTree file;
+        try { file = Child(name, options: 0x40); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        if ((file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0) return file;
+        file.Dispose();
+        throw new IOException("The connector image is not a regular file.");
     }
 
     internal FileStream OpenRead(string name) => new(OpenRelative(name, 0x100081, 1, 0x40), FileAccess.Read);

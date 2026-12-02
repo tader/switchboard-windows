@@ -44,6 +44,10 @@ public sealed class Manager : IDisposable {
     private Task? reader;
     internal SharingPipe Sharing { get; }
     internal PublicSharing PublicSharing { get; }
+    internal SharingProcess? SharingProcessIdentity() =>
+        ServerStarted && child is { } supervisor
+            ? WindowsTcpListeners.VerifiedOwner(() => WindowsTcpListeners.Owners(Settings.Host, Settings.Port), job, supervisor.Id)
+            : null;
     private string? observedCore;
     internal bool CoreReplacementConfirmed(string owner) => observedCore != null && observedCore != owner;
     private readonly SemaphoreSlim commands = new(1);
@@ -56,11 +60,12 @@ public sealed class Manager : IDisposable {
     private bool disposed;
     public Action<string> AccountBrowserOpener { get; set; } = OpenUrl;
     public Manager(Settings? settings=null) : this(settings,value=>value.Save()) {}
-    internal Manager(Settings? settings, Action<Settings> saveSettings) {
+    internal Manager(Settings? settings, Action<Settings> saveSettings, string? preferenceFolder = null,
+        Func<SharingProcess, bool>? inspectProvisionalExit = null) {
         Settings=settings??global::Switchboard.Settings.Load();
         this.saveSettings=saveSettings;
         Sharing = new SharingPipe(SendSharing);
-        PublicSharing = new PublicSharing(this);
+        PublicSharing = new PublicSharing(this, preferenceFolder ?? global::Switchboard.Settings.Root, inspectProvisionalExit);
         Maintenance.RecoverCommittedRelocation(Settings);
         try { RecoverPendingSelection(); }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) {
@@ -332,7 +337,14 @@ public sealed class Manager : IDisposable {
     }
     private Task currentWork=Task.CompletedTask;
     public Task Work(Func<Task> action) { if(Busy)return Task.CompletedTask;return currentWork=RunWork(action); }
-    public async Task<bool> Shutdown() { if(Busy){Installation?.Cancel();await currentWork;}return await Stop(); }
+    public async Task<bool> Shutdown() {
+        if (Busy) { Installation?.Cancel(); await currentWork; }
+        if (!await Stop()) return false;
+        if (PublicSharing.ShutdownPending) await PublicSharing.RetryShutdown();
+        if (!PublicSharing.ShutdownPending && !await PublicSharing.Stop()) return true;
+        PublicSharing.FinishSession();
+        return true;
+    }
     private async Task RunWork(Func<Task> action) { if (Busy) return; Busy = true; Error = null; Notify(); try { await action(); } catch (Exception e) { Error = e.Message; if(!Running)Status="Not running"; } finally { Busy = false; Notify(); } }
     private async Task InstallCore() {
         if (File.Exists(Path.Combine(Settings.StatePath,Maintenance.RelocationFile))) throw new Exception("A folder move is pending. Retry Save Changes with the same destination folders before installing a runtime.");
