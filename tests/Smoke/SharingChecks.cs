@@ -128,6 +128,8 @@ internal static class SharingChecks {
             await CheckProvisionalInspectionFailure(fixture);
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
+            CheckListenerSnapshotChanges();
+            CheckDistinctLoopbackListeners();
 
             if (CloudflareHelper.Supported) {
                 using var badDownload = new HttpClient(new InvalidBinary());
@@ -160,6 +162,49 @@ internal static class SharingChecks {
         using var first = new Mutex(true, name, out var acquired);
         using var second = new Mutex(true, name, out var duplicate);
         Require(acquired && !duplicate, "Two managers could claim the same profile writer guard.");
+    }
+
+    private static void CheckListenerSnapshotChanges() {
+        var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var job = new Job();
+        using var first = LaunchCommand(command);
+        using var second = LaunchCommand(command);
+        job.Attach(first);
+        job.Attach(second);
+
+        foreach (int[] changed in new[] { new[] { second.Id }, new[] { first.Id, second.Id }, Array.Empty<int>() }) {
+            int snapshots = 0;
+            var identity = WindowsTcpListeners.VerifiedOwner(
+                () => ++snapshots == 1 ? [first.Id] : changed, job, Environment.ProcessId);
+            Require(snapshots == 2 && identity == null, "A removed, reassigned, or ambiguous listener supplied a verified identity.");
+        }
+        var stable = WindowsTcpListeners.VerifiedOwner(() => [first.Id], job, Environment.ProcessId);
+        Require(stable == SharingProcess.Capture(first), "A stable listener did not produce the expected identity.");
+        job.Dispose();
+        first.WaitForExit();
+        second.WaitForExit();
+    }
+
+    private static void CheckDistinctLoopbackListeners() {
+        var resolved = Dns.GetHostAddresses("localhost");
+        var address = resolved.First(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
+        var distinct = new[] { IPAddress.Parse("127.0.0.2"), IPAddress.Parse("127.0.0.3") }
+            .First(ip => !resolved.Contains(ip));
+        var unrelated = new System.Net.Sockets.TcpListener(distinct, 0);
+        unrelated.Start();
+        try {
+            var port = ((IPEndPoint)unrelated.LocalEndpoint).Port;
+            Require(WindowsTcpListeners.Owners(distinct.ToString(), port).Contains(Environment.ProcessId),
+                "The unrelated listener was not visible at the distinct loopback address.");
+            Require(!WindowsTcpListeners.Owners("localhost", port).Any(),
+                "The localhost lookup accepted a listener on an address it did not resolve.");
+            var intended = new System.Net.Sockets.TcpListener(address, port);
+            intended.Start();
+            try {
+                Require(WindowsTcpListeners.Owners("localhost", port).SequenceEqual([Environment.ProcessId]),
+                    "The intended localhost endpoint was not recognized with both listeners active.");
+            } finally { intended.Stop(); }
+        } finally { unrelated.Stop(); }
     }
 
     private static async Task CheckStaleConsent(string fixture, Settings prefs,

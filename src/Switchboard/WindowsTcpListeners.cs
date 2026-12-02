@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -15,15 +16,28 @@ internal static class WindowsTcpListeners {
     private static extern uint GetExtendedTcpTable([Out] byte[]? table, ref uint size, int sorted,
         int addressFamily, int tableClass, uint reserved);
 
-    internal static IEnumerable<int> Owners(string host, int port) {
-        var address = host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ? null : IPAddress.Parse(host);
-        if (address == null || address.AddressFamily == AddressFamily.InterNetwork)
-            foreach (var owner in Read(AddressFamily.InterNetwork, address, port)) yield return owner;
-        if (address == null || address.AddressFamily == AddressFamily.InterNetworkV6)
-            foreach (var owner in Read(AddressFamily.InterNetworkV6, address, port)) yield return owner;
+    internal static SharingProcess? VerifiedOwner(Func<IEnumerable<int>> snapshot, Job job, int supervisorPid) {
+        var before = snapshot().Distinct().Take(2).ToArray();
+        if (before.Length != 1 || before[0] == supervisorPid) return null;
+        Process candidate;
+        try { candidate = Process.GetProcessById(before[0]); }
+        catch (ArgumentException) { return null; }
+        using (candidate) {
+            // Job.Owns opens the process handle and Process holds it until disposal.
+            if (!job.Owns(candidate) || candidate.HasExited) return null;
+            var identity = SharingProcess.Capture(candidate);
+            var after = snapshot().Distinct().Take(2).ToArray();
+            return after.Length == 1 && after[0] == identity.Pid && !candidate.HasExited ? identity : null;
+        }
     }
 
-    private static IEnumerable<int> Read(AddressFamily family, IPAddress? address, int port) {
+    internal static IEnumerable<int> Owners(string host, int port) {
+        var addresses = IPAddress.TryParse(host, out var address) ? [address] : Dns.GetHostAddresses(host);
+        foreach (var group in addresses.GroupBy(value => value.AddressFamily))
+            foreach (var owner in Read(group.Key, group.ToHashSet(), port)) yield return owner;
+    }
+
+    private static IEnumerable<int> Read(AddressFamily family, HashSet<IPAddress> addresses, int port) {
         bool ipv6 = family == AddressFamily.InterNetworkV6;
         // The native tables have a DWORD count followed by MIB_TCP[6]ROW_OWNER_PID rows.
         int rowSize = ipv6 ? 56 : 24;
@@ -46,7 +60,7 @@ internal static class WindowsTcpListeners {
                     var listener = ipv6
                         ? new IPAddress(localAddress, BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(offset + 16)))
                         : new IPAddress(localAddress);
-                    if (address == null ? !IPAddress.IsLoopback(listener) : !listener.Equals(address)) continue;
+                    if (!addresses.Contains(listener)) continue;
                     int pid = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset + pidOffset));
                     if (pid > 0) yield return pid;
                 }

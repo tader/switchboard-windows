@@ -44,22 +44,10 @@ public sealed class Manager : IDisposable {
     private Task? reader;
     internal SharingPipe Sharing { get; }
     internal PublicSharing PublicSharing { get; }
-    internal SharingProcess? SharingProcessIdentity() {
-        if (!ServerStarted) return null;
-        SharingProcess? serving = null;
-        foreach (var pid in WindowsTcpListeners.Owners(Settings.Host, Settings.Port).Distinct()) {
-            if (child?.Id == pid) continue;
-            Process process;
-            try { process = Process.GetProcessById(pid); }
-            catch (ArgumentException) { continue; }
-            using (process) {
-                if (process.HasExited || !job.Owns(process)) continue;
-                if (serving != null) return null;
-                serving = SharingProcess.Capture(process);
-            }
-        }
-        return serving;
-    }
+    internal SharingProcess? SharingProcessIdentity() =>
+        ServerStarted && child is { } supervisor
+            ? WindowsTcpListeners.VerifiedOwner(() => WindowsTcpListeners.Owners(Settings.Host, Settings.Port), job, supervisor.Id)
+            : null;
     private string? observedCore;
     internal bool CoreReplacementConfirmed(string owner) => observedCore != null && observedCore != owner;
     private readonly SemaphoreSlim commands = new(1);
