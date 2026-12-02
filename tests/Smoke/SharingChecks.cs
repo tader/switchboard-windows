@@ -124,6 +124,7 @@ internal static class SharingChecks {
             await CheckReplacementReclassification(fixture);
             await CheckInvalidFallbackPids(fixture);
             await CheckUnreadableOwnershipFlags(fixture);
+            await CheckLateUnreadableRecord(fixture);
             await CheckProvisionalInspectionFailure(fixture);
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
@@ -397,6 +398,52 @@ internal static class SharingChecks {
         } finally {
             if (!running.HasExited) running.Kill();
             await running.WaitForExitAsync();
+        }
+    }
+
+    private static async Task CheckLateUnreadableRecord(string fixture) {
+        var folder = Path.Combine(fixture, "late-unreadable-record");
+        var prefs = new Settings {
+            StableSharingAuto = true, DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater")
+        };
+        Directory.CreateDirectory(prefs.DataPath);
+        Directory.CreateDirectory(prefs.StatePath);
+        var serverLock = Path.Combine(prefs.DataPath, ".server-lock");
+        var childFile = Path.Combine(prefs.StatePath, "child.json");
+        var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var original = LaunchCommand(cmd);
+        using var replacement = LaunchCommand(cmd);
+        string Pid(int pid) => System.Text.Json.JsonSerializer.Serialize(new { pid });
+        try {
+            var originalRecord = Pid(original.Id);
+            File.WriteAllText(serverLock, originalRecord);
+            using var manager = new Manager(prefs, _ => { }, folder);
+            var sharing = manager.PublicSharing;
+            sharing.ReplacementIdentityFixture = () => SharingProcess.Capture(replacement);
+            await sharing.RetrySaving();
+            await sharing.RetryShutdown();
+            var initial = new ExperimentalSharingPolicy(folder, legacy: false).State;
+            Require(initial.LegacyRecordsInspected == 1 && initial.LegacyRecordsPending == 0 &&
+                sharing.ShutdownPending, "The fixture did not begin with one observed live original and one absent PID file.");
+
+            File.WriteAllText(childFile, """{"pid":"unreadable"}""");
+            original.Kill();
+            await original.WaitForExitAsync();
+            File.WriteAllText(serverLock, Pid(replacement.Id));
+            await sharing.RetryShutdown();
+            var afterExit = new ExperimentalSharingPolicy(folder, legacy: false).State;
+            Require(sharing.ShutdownPending && !sharing.ShutdownVerified &&
+                afterExit.LegacyRecordsPending == 2 && afterExit.LegacyRecordsInspected == 1,
+                "The known original's exit erased the newly unreadable record or its independent evidence.");
+
+            File.WriteAllText(childFile, originalRecord);
+            await sharing.RetryShutdown();
+            Require(sharing.ShutdownVerified && !replacement.HasExited,
+                "Recovery did not complete after repair with the replacement still running.");
+        } finally {
+            if (!original.HasExited) original.Kill();
+            if (!replacement.HasExited) replacement.Kill();
+            await Task.WhenAll(original.WaitForExitAsync(), replacement.WaitForExitAsync());
         }
     }
 

@@ -210,9 +210,11 @@ internal sealed partial class PublicSharing {
     }
 
     private async Task RetireIngress() {
-        if (ingressRetired) return;
+        if (ingressRetired && !needsStartupRecovery) return;
         var state = policy.State;
-        if (needsStartupRecovery && ((state.Process == null || legacyEvidenceRequired) && !legacyOwnerInspected || legacyRecordsPending != 0 || provisionalLegacyProcesses.Count != 0)) {
+        // A missing PID file can appear between attempts, even after another owner was identified.
+        if (needsStartupRecovery && (state.Process == null || legacyEvidenceRequired ||
+            legacyRecordsPending != 0 || provisionalLegacyProcesses.Count != 0)) {
             InspectLegacyOwners();
             if (savedOff && (legacyRecordsPending != state.LegacyRecordsPending || legacyRecordsInspected != state.LegacyRecordsInspected ||
                 !legacyProcesses.SetEquals(state.LegacyProcesses ?? []) ||
@@ -220,7 +222,7 @@ internal sealed partial class PublicSharing {
                 policy.Write(state with { LegacyProcesses = legacyProcesses.ToArray(), LegacyRecordsPending = legacyRecordsPending,
                     ProvisionalLegacyProcesses = provisionalLegacyProcesses.ToArray(), LegacyRecordsInspected = legacyRecordsInspected });
         }
-        if (state.Process is { } original && !original.Exited()) {
+        if (!ingressRetired && state.Process is { } original && !original.Exited()) {
             if (Pipe.Instance != state.Core || manager.SharingProcessIdentity() != original)
                 throw new IOException("The original Switchboard runtime has not confirmed shutdown.");
             await Pipe.Request(Mode, "stop");
