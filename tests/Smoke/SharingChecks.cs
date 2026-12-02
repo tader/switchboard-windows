@@ -123,6 +123,7 @@ internal static class SharingChecks {
             await CheckUnknownEvidenceAcrossRelaunch(fixture);
             await CheckReplacementReclassification(fixture);
             await CheckInvalidFallbackPids(fixture);
+            await CheckUnreadableOwnershipFlags(fixture);
             await CheckProvisionalInspectionFailure(fixture);
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
@@ -380,19 +381,48 @@ internal static class SharingChecks {
                 await manager.PublicSharing.RetryShutdown();
                 var saved = new ExperimentalSharingPolicy(folder, legacy: false).State;
                 Require(saved.ProvisionalLegacyProcesses?.Single() == replacement && saved.LegacyProcesses?.Length == 0 &&
-                    manager.PublicSharing.ShutdownPending,
+                    saved.LegacyRecordsInspected == 1 && manager.PublicSharing.ShutdownPending,
                     "An unclassified live replacement was promoted to original ownership.");
             }
 
+            var newOwner = System.Text.Json.JsonSerializer.Serialize(new { pid = replacement.Pid });
+            File.WriteAllText(Path.Combine(prefs.DataPath, ".server-lock"), newOwner);
+            File.WriteAllText(Path.Combine(prefs.StatePath, "child.json"), newOwner);
             using var relaunched = new Manager(prefs, _ => { }, folder);
             relaunched.PublicSharing.ReplacementIdentityFixture = () => replacement;
             await relaunched.PublicSharing.RetrySaving();
             await relaunched.PublicSharing.RetryShutdown();
             Require(relaunched.PublicSharing.ShutdownVerified && !running.HasExited,
-                "Retry did not reconcile the replacement while leaving it running.");
+                "Replacing both PID files erased prior exit evidence or stopped the running replacement.");
         } finally {
             if (!running.HasExited) running.Kill();
             await running.WaitForExitAsync();
+        }
+    }
+
+    private static async Task CheckUnreadableOwnershipFlags(string fixture) {
+        foreach (var flag in new[] {
+            nameof(SharingConsent.OriginalIdentityInvalid), nameof(SharingConsent.LegacyOwnerUnresolved),
+            nameof(SharingConsent.ConnectorEvidenceUnresolved)
+        }) {
+            var folder = Path.Combine(fixture, "unreadable-" + flag);
+            Settings.PrivateFolder(folder);
+            var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "Updater") };
+            var file = Path.Combine(folder, "experimental-sharing.json");
+            var fields = new Dictionary<string, object?> {
+                ["Enabled"] = false, ["SessionOpen"] = true, ["AutoEligible"] = false, ["ShutdownPending"] = true,
+                [flag] = "unreadable"
+            };
+            File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(fields));
+            for (int launch = 0; launch < 2; launch++) {
+                using var manager = new Manager(prefs, _ => { }, folder);
+                await manager.PublicSharing.RetrySaving();
+                await manager.PublicSharing.RetryShutdown();
+                using var saved = System.Text.Json.JsonDocument.Parse(File.ReadAllText(file));
+                Require(saved.RootElement.GetProperty(flag).ValueKind == System.Text.Json.JsonValueKind.True &&
+                    manager.PublicSharing.ShutdownPending && !manager.PublicSharing.ShutdownVerified,
+                    $"Unreadable ownership field {flag} lost its blocker after save or relaunch.");
+            }
         }
     }
 

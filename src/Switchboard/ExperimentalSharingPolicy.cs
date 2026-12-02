@@ -31,7 +31,7 @@ internal sealed record SharingConsent([property: JsonRequired] bool Enabled,
     [property: JsonRequired] bool ShutdownPending, string? Core, SharingProcess? Process, string? Connector,
     WindowsRetentionTree.Identity? ConnectorFile = null, long ConnectorNotBefore = 0,
     SharingProcess? ConnectorProcess = null, SharingProcess? LegacyProcess = null,
-    bool LegacyOwnerUnresolved = false, SharingProcess[]? LegacyProcesses = null, bool OriginalIdentityInvalid = false, int? UnresolvedOriginalPid = null, int LegacyRecordsPending = 0, bool ConnectorEvidenceUnresolved = false, SharingProcess[]? ProvisionalLegacyProcesses = null);
+    bool LegacyOwnerUnresolved = false, SharingProcess[]? LegacyProcesses = null, bool OriginalIdentityInvalid = false, int? UnresolvedOriginalPid = null, int LegacyRecordsPending = 0, bool ConnectorEvidenceUnresolved = false, SharingProcess[]? ProvisionalLegacyProcesses = null, int LegacyRecordsInspected = 0);
 
 internal sealed class ExperimentalSharingPolicy {
     private readonly string file;
@@ -63,13 +63,16 @@ internal sealed class ExperimentalSharingPolicy {
             catch (JsonException) { damaged = true; return default; }
         }
 
+        bool Unresolved(string name) =>
+            root.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.False;
+
         var enabled = Take<bool?>(nameof(SharingConsent.Enabled));
         var session = Take<bool?>(nameof(SharingConsent.SessionOpen));
         var eligible = Take<bool?>(nameof(SharingConsent.AutoEligible));
         var pending = Take<bool?>(nameof(SharingConsent.ShutdownPending));
         var core = Take<string>(nameof(SharingConsent.Core));
         var process = Take<SharingProcess>(nameof(SharingConsent.Process));
-        var originalInvalid = Take<bool>(nameof(SharingConsent.OriginalIdentityInvalid));
+        var originalInvalid = Unresolved(nameof(SharingConsent.OriginalIdentityInvalid));
         var unresolvedPid = Take<int?>(nameof(SharingConsent.UnresolvedOriginalPid));
         bool Malformed(string name) => root.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;
         bool invalidFallback = unresolvedPid is not > 0 && Malformed(nameof(SharingConsent.UnresolvedOriginalPid));
@@ -95,7 +98,7 @@ internal sealed class ExperimentalSharingPolicy {
             !System.Text.RegularExpressions.Regex.IsMatch(image.FileId, @"\A[0-9A-Fa-f]{32}\z"))) image = null;
         var launchTime = Take<long>(nameof(SharingConsent.ConnectorNotBefore));
         var connectorProcess = Take<SharingProcess>(nameof(SharingConsent.ConnectorProcess));
-        var connectorUnknown = Take<bool>(nameof(SharingConsent.ConnectorEvidenceUnresolved));
+        var connectorUnknown = Unresolved(nameof(SharingConsent.ConnectorEvidenceUnresolved));
         if (connector != null && (!Path.IsPathFullyQualified(connector) ||
             !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(connector), @"\Aowned-connector-[0-9a-f]{32}\.exe\z"))) {
             connectorUnknown = true;
@@ -113,7 +116,14 @@ internal sealed class ExperimentalSharingPolicy {
 
         var recordBits = Take<int?>(nameof(SharingConsent.LegacyRecordsPending));
         var records = recordBits ?? (root.TryGetProperty(nameof(SharingConsent.LegacyRecordsPending), out _) ? 3 : 0);
-        var legacyUnknown = Take<bool>(nameof(SharingConsent.LegacyOwnerUnresolved));
+        var legacyUnknown = Unresolved(nameof(SharingConsent.LegacyOwnerUnresolved));
+        var inspectedBits = Take<int?>(nameof(SharingConsent.LegacyRecordsInspected));
+        bool invalidInspection = root.TryGetProperty(nameof(SharingConsent.LegacyRecordsInspected), out _) &&
+            inspectedBits is not (>= 0 and <= 3);
+        bool unreadableLegacyFlag = root.TryGetProperty(nameof(SharingConsent.LegacyOwnerUnresolved), out var legacyFlag) &&
+            legacyFlag.ValueKind is not (JsonValueKind.True or JsonValueKind.False);
+        var inspected = invalidInspection || unreadableLegacyFlag ? 0 : inspectedBits ?? 0;
+        legacyUnknown |= invalidInspection;
         if (records is < 0 or > 3) { records = 3; legacyUnknown = true; }
         var legacy = new HashSet<SharingProcess>();
         void AddLegacy(JsonElement entry, HashSet<SharingProcess> target) {
@@ -141,7 +151,8 @@ internal sealed class ExperimentalSharingPolicy {
             !recover && eligible == true, recover || pending == true, core, process, connector, image, launchTime,
             connectorProcess, LegacyOwnerUnresolved: legacyUnknown, LegacyProcesses: legacy.ToArray(),
             OriginalIdentityInvalid: originalInvalid, UnresolvedOriginalPid: unresolvedPid,
-            LegacyRecordsPending: records, ConnectorEvidenceUnresolved: connectorUnknown, ProvisionalLegacyProcesses: provisional.ToArray());
+            LegacyRecordsPending: records, ConnectorEvidenceUnresolved: connectorUnknown, ProvisionalLegacyProcesses: provisional.ToArray(),
+            LegacyRecordsInspected: inspected);
     }
 
     internal void Write(SharingConsent value) {
