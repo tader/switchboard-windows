@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/tader/switchboard-windows/compare/v0.5.0...v0.6.0) (2026-12-02)
+
+
+### Features
+
+* gate Windows public sharing behind experimental opt-in ([d1a9d68](https://github.com/tader/switchboard-windows/commit/d1a9d68fb3462eb57644af6153a0cdb36c2710fb))
+
 ## [0.5.0](https://github.com/tader/switchboard-windows/compare/v0.4.3...v0.5.0) (2026-12-01)
 
 
