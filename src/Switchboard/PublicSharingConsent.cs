@@ -12,6 +12,7 @@ internal sealed partial class PublicSharing {
     private long consentEpoch;
     private bool eligibilityPending;
     private bool eligibilityFailed;
+    internal long EligibilityFailureEpisode { get; private set; }
     private bool reconciled;
     private bool savedOff;
     private bool needsStartupRecovery;
@@ -113,14 +114,12 @@ internal sealed partial class PublicSharing {
             reconciled = ShutdownVerified = true;
             ShutdownPending = false;
             // Keep the session marker until clean exit, even after reconciliation.
-            if (savedOff) {
-                SavePending = true;
-                await RetrySaving();
-            }
+            if (savedOff) SavePending = true;
         } finally {
             Recovering = false;
             manager.Notify();
         }
+        if (savedOff) await RetrySaving();
     }
 
     internal void BeginRecovery() {
@@ -143,7 +142,10 @@ internal sealed partial class PublicSharing {
         try {
             policy.Write(policy.State with { AutoEligible = true });
             eligibilityPending = eligibilityFailed = false;
-        } catch { eligibilityFailed = true; }
+        } catch {
+            if (!eligibilityFailed) EligibilityFailureEpisode++;
+            eligibilityFailed = true;
+        }
         manager.Notify();
     }
 

@@ -27,6 +27,7 @@ internal static class SharingChecks {
             var prefs = new Settings { Configured = true, DataPath = Path.Combine(fixture, "Data"), StatePath = Path.Combine(fixture, "Updater") };
             using var manager = new Manager(prefs, _ => { }, fixture);
             var window = new MainWindow(manager) { Width = 460, Height = 500 };
+            manager.Changed += window.Refresh;
             window.Show();
             window.Activate();
             window.FocusPublicSharing();
@@ -72,8 +73,20 @@ internal static class SharingChecks {
             var proceed = (Button)actions.Children[1];
             Require(cancel.IsCancel && cancel.IsDefault && !proceed.IsDefault, "The destructive default action was not Cancel.");
             window.FocusPublicSharing();
-            wait(manager.PublicSharing.SetExperimental(false));
-            window.FocusPublicSharing();
+            var optOut = manager.PublicSharing.SetExperimental(false);
+            if (window.IsActive) {
+                Require(Keyboard.FocusedElement is RadioButton { Content: "Advanced" },
+                    "Opt-out did not move focus out of the removed sharing section.");
+                Require(manager.PublicSharing.Saving && manager.PublicSharing.ShutdownVerified &&
+                    descendants(window).OfType<TextBlock>().Any(text => text.Text == "Public sharing stopped.") &&
+                    descendants(window).OfType<TextBlock>().Any(text => text.Text == "Saving experimental features preference…"),
+                    "Confirmed shutdown was hidden while the preference was being saved.");
+            }
+            wait(optOut);
+            if (window.IsActive)
+                Require(Keyboard.FocusedElement is CheckBox focused &&
+                    AutomationProperties.GetAutomationId(focused) == "ExperimentalToggle",
+                    "Opt-out did not restore deferred focus to the available toggle.");
             window.UpdateLayout();
             Require(!descendants(window).OfType<FrameworkElement>()
                 .Any(element => AutomationProperties.GetAutomationId(element) == "SharingHeading"),
@@ -90,7 +103,7 @@ internal static class SharingChecks {
                 relaunched.PublicSharing.FinishSession();
             }
             window.Hide();
-            wait(CheckStaleConsent(fixture, prefs));
+            wait(CheckStaleConsent(fixture, prefs, descendants));
             wait(CheckUnassignedConnector(fixture));
 
             if (CloudflareHelper.Supported) {
@@ -104,7 +117,8 @@ internal static class SharingChecks {
         }
     }
 
-    private static async Task CheckStaleConsent(string fixture, Settings prefs) {
+    private static async Task CheckStaleConsent(string fixture, Settings prefs,
+        Func<DependencyObject, IEnumerable<DependencyObject>> descendants) {
         var policyFolder = Path.Combine(fixture, "stale-consent");
         using var prior = new Manager(prefs, _ => { }, policyFolder);
         await prior.PublicSharing.SetExperimental(true);
@@ -117,8 +131,30 @@ internal static class SharingChecks {
             Require(interrupted.PublicSharing.Interrupted && !interrupted.PublicSharing.Enabled,
                 "A stale enabled record restored consent after a failed off write.");
         }
-        await prior.PublicSharing.RetrySaving();
-        Require(!prior.PublicSharing.SavePending, "Saving did not converge after the file became writable.");
+        var window = new MainWindow(prior);
+        prior.Changed += window.Refresh;
+        window.Show();
+        window.Activate();
+        try {
+            window.FocusPublicSharing();
+            window.UpdateLayout();
+            var retry = descendants(window).OfType<Button>().Single(button =>
+                AutomationProperties.GetAutomationId(button) == "ExperimentalSave");
+            retry.Focus();
+            retry.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (window.IsActive)
+                Require(Keyboard.FocusedElement is RadioButton { Content: "Advanced" },
+                    "Retry saving did not keep focus in Advanced while saving.");
+            await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            Require(!prior.PublicSharing.SavePending, "Saving did not converge after the file became writable.");
+            if (window.IsActive)
+                Require(Keyboard.FocusedElement is CheckBox toggle &&
+                    AutomationProperties.GetAutomationId(toggle) == "ExperimentalToggle",
+                    "Retry saving did not restore deferred focus to the toggle.");
+        } finally {
+            prior.Changed -= window.Refresh;
+            window.Hide();
+        }
     }
 
     private static async Task CheckUnassignedConnector(string fixture) {

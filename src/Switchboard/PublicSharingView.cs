@@ -17,6 +17,7 @@ public sealed partial class MainWindow {
     private readonly Dictionary<string, FrameworkElement> sharingControls = new(StringComparer.Ordinal);
     private string? sharingNotice;
     private string? lastSharingStatus;
+    private long announcedEligibilityFailure;
     private string setupAccount = "";
     private string setupZone = "";
 
@@ -60,7 +61,10 @@ public sealed partial class MainWindow {
         AddExperimentalBadge(panel);
         if (sharing.AutoRequiresStart) {
             if (sharing.EligibilityFailed) {
-                LiveMessage("Public sharing started. Automatic start will stay off until Switchboard can save your preference.", panel);
+                var announce = IsActive && announcedEligibilityFailure != sharing.EligibilityFailureEpisode;
+                if (announce) announcedEligibilityFailure = sharing.EligibilityFailureEpisode;
+                LiveMessage("Public sharing started. Automatic start will stay off until Switchboard can save your preference.",
+                    panel, announce);
                 var retry = Button("Retry saving", () => {
                     if (sharing.Allows(epoch)) sharing.RetryEligibility();
                     return Task.CompletedTask;

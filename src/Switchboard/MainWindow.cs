@@ -60,6 +60,8 @@ public sealed partial class MainWindow : Window {
         Content=layout;
         generalTab.Checked+=(_,_)=>SelectPane(false);
         advancedTab.Checked+=(_,_)=>SelectPane(true);
+        advancedTab.LostKeyboardFocus+=(_,_)=>restoreExperimentalFocus=false;
+        Deactivated+=(_,_)=>restoreExperimentalFocus=false;
         PreviewKeyDown+=(_,e)=>{
             if (advanced && e.Key==Key.S && Keyboard.Modifiers==ModifierKeys.Control && CanSaveAdvanced) {
                 e.Handled=true;
@@ -82,6 +84,7 @@ public sealed partial class MainWindow : Window {
 
     void SelectPane(bool showAdvanced) {
         advanced=showAdvanced;
+        if (!advanced) restoreExperimentalFocus=false;
         scroll.ScrollToTop();
         Refresh(forceBody:true);
     }
@@ -241,6 +244,7 @@ public sealed partial class MainWindow : Window {
                 if (replacement is { IsEnabled: true }) replacement.Focus();
                 else FocusExperimentalToggle(scrollToToggle: false);
             }
+            RestoreDeferredExperimentalFocus();
             if (!string.IsNullOrEmpty(sharingFocus) && !advanced) {
                 RestoreSharingFocus(sharingFocus);
                 if (urlSelection is { } selection && Keyboard.FocusedElement is TextBox url && url.Text == selection.Text)

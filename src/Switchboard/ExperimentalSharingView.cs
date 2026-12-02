@@ -2,11 +2,13 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Input;
 
 namespace Switchboard;
 
 public sealed partial class MainWindow {
     private CheckBox? experimentalToggle;
+    private bool restoreExperimentalFocus;
     private string? experimentalNavigationNotice;
     private readonly Dictionary<string, string> experimentalAnnouncements = new();
 
@@ -20,8 +22,21 @@ public sealed partial class MainWindow {
     private void FocusExperimentalToggle(bool scrollToToggle) {
         if (experimentalToggle is not { } toggle || !IsActive) return;
         if (scrollToToggle) toggle.BringIntoView();
-        if (toggle.IsEnabled) toggle.Focus();
-        else advancedTab.Focus();
+        if (toggle.IsEnabled) {
+            restoreExperimentalFocus = false;
+            toggle.Focus();
+        } else {
+            restoreExperimentalFocus = advancedTab.Focus();
+        }
+    }
+
+    private void RestoreDeferredExperimentalFocus() {
+        if (!restoreExperimentalFocus) return;
+        if (!advanced || !IsActive || Keyboard.FocusedElement != advancedTab) {
+            restoreExperimentalFocus = false;
+        } else if (experimentalToggle is { IsEnabled: true }) {
+            FocusExperimentalToggle(scrollToToggle: true);
+        }
     }
 
     private void RenderExperimentalSettings() {
@@ -53,9 +68,9 @@ public sealed partial class MainWindow {
             ? "Switchboard couldn’t save your preference. Experimental features are off."
             : sharing.PreferenceSaved ? "Experimental features preference saved." : null,
             sharing.SavePending && !sharing.Saving ? "Retry saving" : null, sharing.RetrySaving);
-        Feedback("Stop", sharing.Recovering ? "Stopping public sharing…"
-            : sharing.ShutdownPending ? "Switchboard couldn’t confirm that public access has stopped. It may still be reachable."
-            : sharing.ShutdownVerified ? "Public sharing stopped." : null,
+        Feedback("Stop", sharing.ShutdownVerified ? "Public sharing stopped."
+            : sharing.Recovering ? "Stopping public sharing…"
+            : sharing.ShutdownPending ? "Switchboard couldn’t confirm that public access has stopped. It may still be reachable." : null,
             sharing.ShutdownPending && !sharing.Recovering ? "Retry stopping public access" : null, sharing.RetryShutdown);
         Feedback("Interrupted", sharing.Interrupted
             ? "Switchboard didn’t finish its last session. Turn on experimental features again to use Public Sharing." : null);
