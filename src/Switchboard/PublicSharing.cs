@@ -26,12 +26,16 @@ internal sealed partial class PublicSharing {
     private string? owner;
     private bool suppressAuto;
     private bool retryOnReplacement;
-    private bool monitoring;
-    private bool providerBusy;
+    private CancellationTokenSource? monitoringOperation;
+    private CancellationTokenSource? providerOperation;
+    private CancellationTokenSource? committingRotation;
+    private bool monitoring => monitoringOperation != null;
+    private bool providerBusy => providerOperation != null;
     private bool stopping;
     private int failures;
     private int reconnectFailures;
     private long nextHealthCheck;
+    private readonly SemaphoreSlim storageWorker = new(1);
     internal string Mode => manager.Settings.SharingMode == Stable ? Stable : Instant;
     internal bool Auto => Mode == Instant ? manager.Settings.InstantSharingAuto : manager.Settings.StableSharingAuto;
     internal SharingLinks? Links { get; private set; }
@@ -100,20 +104,68 @@ internal sealed partial class PublicSharing {
         ReclaimConnectorFiles();
     }
 
-    private async Task<(string Generation, string Target)> Prepare(string mode, CancellationToken cancellation) {
+    internal void BeginProviderOperation(CancellationTokenSource operation) {
+        if (providerOperation != null) throw new InvalidOperationException("Another Cloudflare operation is active.");
+        providerOperation = operation;
+    }
+
+    internal CancellationTokenSource BeginOperation() {
+        if (active != null || stopping) throw new InvalidOperationException("Another Public Sharing operation is active.");
+        owner = Pipe.Instance;
+        return active = new CancellationTokenSource();
+    }
+
+    internal void FinishProviderOperation(CancellationTokenSource operation) {
+        if (ReferenceEquals(providerOperation, operation)) providerOperation = null;
+        if (ReferenceEquals(committingRotation, operation)) committingRotation = null;
+    }
+
+    internal void MarkRotationCommit(CancellationTokenSource operation) {
+        operation.Token.ThrowIfCancellationRequested();
+        if (!ReferenceEquals(providerOperation, operation)) throw new OperationCanceledException();
+        committingRotation = operation;
+    }
+
+    internal bool InterruptProviderOperation(CancellationTokenSource operation) {
+        var requiresStop = ReferenceEquals(committingRotation, operation);
+        operation.Cancel();
+        return requiresStop;
+    }
+
+    internal Task<T> RunStorage<T>(Func<Task<T>> work, CancellationToken cancellation) => Task.Run(async () => {
+        await storageWorker.WaitAsync(cancellation);
+        try {
+            cancellation.ThrowIfCancellationRequested();
+            return await work();
+        } finally { storageWorker.Release(); }
+    }, cancellation);
+
+    private async Task<(string Generation, string Target, long ExpiresAt)> Prepare(string mode, CancellationToken cancellation) {
         RequireConsent(cancellation);
-        using var id = SharingIdentity.Load(Root, File.Exists(Path.Combine(manager.Settings.DataPath, "public-ingress.json")));
-        Settings.Atomic(CaPath, id.Certificate);
-        var prepared = await Pipe.Request(mode, "prepare", Args(("cert", id.Certificate), ("key", id.Key), ("mode", mode)), cancellation);
+        var root = Root;
+        var caPath = CaPath;
+        var endpoint = Path.Combine(manager.Settings.DataPath, "public-ingress.json");
+        var identity = await RunStorage(() => {
+            using var id = SharingIdentity.Load(root, File.Exists(endpoint));
+            cancellation.ThrowIfCancellationRequested();
+            var certificate = id.Certificate;
+            Settings.Atomic(caPath, certificate);
+            return Task.FromResult((Certificate: certificate, Key: id.Key, Fingerprint: id.Fingerprint));
+        }, cancellation).WaitAsync(cancellation);
+        RequireConsent(cancellation);
+        var prepared = await Pipe.Request(mode, "prepare", Args(("cert", identity.Certificate), ("key", identity.Key), ("mode", mode)), cancellation);
         RequireConsent(cancellation);
         var target = SharingPipe.ReadString(prepared, "ingressUrl");
         var fingerprint = SharingPipe.ReadString(prepared, "fingerprint256")?.Replace(":", "", StringComparison.Ordinal);
         var idValue = SharingPipe.ReadString(prepared, "generation");
+        var expiry = SharingPipe.Field(prepared, "expiresAt");
         if (target == null || !Uri.TryCreate(target, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
             uri.Host != IPAddress.Loopback.ToString() || target != "https://127.0.0.1:" + uri.Port ||
-            !string.Equals(id.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(idValue))
+            !string.Equals(identity.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(idValue) ||
+            expiry.ValueKind != JsonValueKind.Number || !expiry.TryGetInt64(out var expiresAt) ||
+            expiresAt < 0 || expiresAt > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
             throw new IOException("Switchboard returned an unexpected private sharing endpoint.");
-        return (idValue, target);
+        return (idValue, target, expiresAt);
     }
 
     internal async Task Start(bool resetFailures = true, bool explicitStart = true) {
@@ -123,46 +175,58 @@ internal sealed partial class PublicSharing {
         retryOnReplacement = true;
         if (resetFailures) failures = 0;
         reconnectFailures = 0;
-        var operation = active = new CancellationTokenSource();
+        var operation = BeginOperation();
         var cancellation = operation.Token;
-        owner = Pipe.Instance;
+        var core = owner;
         Report("Installing or checking the Cloudflare helper…");
         try {
             await RetireConnector(helper);
             RememberCore(cancellation);
             RequireConsent(cancellation);
             PrepareStorage();
-            var exe = await CloudflareHelper.Install(Root, cancellation);
-            var (candidate, target) = await Prepare(mode, cancellation);
-            RequireConsent(cancellation);
-            generation = candidate;
+            var root = Root;
+            var exe = await RunStorage(() => CloudflareHelper.Install(root, cancellation), cancellation);
             var saved = mode == Stable ? Reservation : null;
-            var token = saved == null ? null : Credential(saved).Read();
-            if (mode == Stable && (saved == null || saved.Target != target || string.IsNullOrEmpty(token)))
+            var token = saved == null ? null : await RunStorage(() => Task.FromResult(Credential(saved).Read()), cancellation);
+            RequireConsent(cancellation);
+            if (mode == Stable && (saved == null || string.IsNullOrEmpty(token)))
                 throw new StableEndpointRecoveryException();
             var launch = Path.Combine(Root, $"owned-connector-{Guid.NewGuid():N}.exe");
-            policy.Write(policy.State with {
-                Connector = launch, ConnectorFile = null, ConnectorNotBefore = DateTime.UtcNow.Ticks, ConnectorProcess = null
-            });
             using var launchDirectory = WindowsRetentionTree.Pin(Root);
-            var pendingLaunch = launch + ".pending";
-            File.Copy(exe, pendingLaunch);
-            var file = launchDirectory.ChildIdentity(Path.GetFileName(pendingLaunch))
-                ?? throw new IOException("The connector executable could not be identified.");
-            try {
-                policy.Write(policy.State with { ConnectorFile = file, ConnectorNotBefore = File.GetCreationTimeUtc(pendingLaunch).Ticks });
-                File.Move(pendingLaunch, launch);
-            } finally {
-                launchDirectory.RemoveFile(Path.GetFileName(pendingLaunch), file);
+            var launchName = Path.GetFileName(launch);
+            string candidate, target;
+            long expiresAt;
+            using (var pending = await RunStorage(() => {
+                using var input = File.OpenRead(exe);
+                return Task.FromResult(launchDirectory.CopyPendingImage(launchName + ".pending", input, cancellation));
+            }, cancellation)) {
+                var published = false;
+                try {
+                    (candidate, target, expiresAt) = await Prepare(mode, cancellation);
+                    RequireOperation(operation, core, cancellation);
+                    generation = candidate;
+                    if (saved != null && saved.Target != target) throw new StableEndpointRecoveryException();
+                    SharingProof.StageBudget(expiresAt);
+                    policy.Write(policy.State with {
+                        Connector = launch, ConnectorFile = pending.Id, ConnectorNotBefore = DateTime.UtcNow.Ticks,
+                        ConnectorProcess = null
+                    });
+                    pending.Publish(launchDirectory, launchName);
+                    published = true;
+                } finally {
+                    if (!published) pending.DiscardPendingImage();
+                }
             }
+            RequireOperation(operation, core, cancellation);
+            var announcementBudget = Math.Min(30_000, SharingProof.StageBudget(expiresAt));
             var connector = helper = new CloudflareHelper();
             connector.Start(launch, Root, target, CaPath, token);
             policy.Write(policy.State with { ConnectorProcess = connector.ProcessIdentity });
             Report("Checking the public address…");
-            var host = saved == null ? await connector.Origin.WaitAsync(TimeSpan.FromSeconds(30), cancellation) : "https://" + saved.Current.Host;
+            var host = saved == null ? await connector.Origin.WaitAsync(TimeSpan.FromMilliseconds(announcementBudget), cancellation) : "https://" + saved.Current.Host;
             RequireConsent(cancellation);
             if (mode == Instant) RememberInstant(host);
-            var links = await StageAndCommit(mode, candidate, host, connector, cancellation);
+            var links = await StageAndCommit(mode, candidate, host, expiresAt, connector, cancellation);
             RequireOwner(mode, connector, cancellation);
             origin = host;
             connector.MarkVerified();
@@ -201,6 +265,7 @@ internal sealed partial class PublicSharing {
         eligibilityPending = eligibilityFailed = false;
         active = null;
         operation?.Cancel();
+        if (!ReferenceEquals(providerOperation, operation)) providerOperation?.Cancel();
         var connector = helper;
         Report("Stopping…");
         try {
@@ -209,6 +274,7 @@ internal sealed partial class PublicSharing {
             await Task.WhenAll(ingress, exited);
             helper = null;
             generation = origin = owner = null;
+            providerOperation = monitoringOperation = committingRotation = null;
             return true;
         } catch (Exception error) {
             Report(Message(error) + " Retry Stop.");
@@ -230,6 +296,7 @@ internal sealed partial class PublicSharing {
         eligibilityPending = eligibilityFailed = false;
         active = null;
         operation?.Cancel();
+        if (operation != null) FinishProviderOperation(operation);
         operation?.Dispose();
         if (closed) {
             if (helper is { } connector) {
@@ -266,7 +333,7 @@ internal sealed partial class PublicSharing {
             _ = Stop(manual: false);
             return;
         }
-        if (Links != null && generation != null && !monitoring) {
+        if (Links != null && generation != null && !monitoring && !providerBusy) {
             var snapshot = SharingPipe.Field(status, "sharing");
             if (SharingPipe.ReadString(snapshot, "state") != "online" ||
                 SharingPipe.ReadString(snapshot, "generation") != generation ||
@@ -293,8 +360,17 @@ internal sealed partial class PublicSharing {
             }
             return;
         }
-        if (Pipe.Instance != owner || ((!connector.Lost || Links == null) && Environment.TickCount64 < nextHealthCheck)) return;
-        monitoring = true;
+        var interruptedRotation = providerOperation != null;
+        if (providerOperation is { } rotation) {
+            if (!connector.Lost) return;
+            if (InterruptProviderOperation(rotation)) {
+                await Stop(manual: false);
+                return;
+            }
+        }
+        if (Pipe.Instance != owner ||
+            (!interruptedRotation && (!connector.Lost || Links == null) && Environment.TickCount64 < nextHealthCheck)) return;
+        monitoringOperation = operation;
         try {
             if (!connector.Lost && Links != null) {
                 try {
@@ -327,7 +403,9 @@ internal sealed partial class PublicSharing {
                 nextHealthCheck = Environment.TickCount64 + Math.Min(++reconnectFailures * 3000, 30000);
                 Report("Couldn’t confirm public sharing stopped. Public URLs are hidden. Use Stop sharing to retry. " + Message(error));
             }
-        } finally { monitoring = false; }
+        } finally {
+            if (ReferenceEquals(monitoringOperation, operation)) monitoringOperation = null;
+        }
     }
 
     internal async Task<string> VerifyDomain(string account, string zone, string token, CancellationToken cancellation) {
@@ -341,10 +419,10 @@ internal sealed partial class PublicSharing {
 
     internal async Task Setup(string account, string zone, string token, string domain) {
         if (!Available || InUse || Mode != Stable) return;
-        var operation = active = new CancellationTokenSource();
+        var operation = BeginOperation();
         var cancellation = operation.Token;
-        owner = Pipe.Instance;
-        providerBusy = true;
+        var core = owner;
+        BeginProviderOperation(operation);
         Report("Setting up Custom Domain Link…");
         try {
             RememberCore(cancellation);
@@ -352,13 +430,15 @@ internal sealed partial class PublicSharing {
             if (await provider.Domain(cancellation) != domain) throw new IOException("The verified domain changed. Review it again.");
             RequireConsent(cancellation);
             PrepareStorage();
-            await CloudflareHelper.Install(Root, cancellation);
+            var root = Root;
+            await RunStorage(() => CloudflareHelper.Install(root, cancellation), cancellation);
             RequireConsent(cancellation);
             var existing = Reservation;
             if (existing == null && File.Exists(ReservationFile)) throw new StableEndpointRecoveryException();
             if (existing != null && (existing.Account != account || existing.Zone != zone || existing.Domain != domain))
                 throw new IOException("Resume setup with the account and zone already reserved on this installation.");
-            var (_, target) = await Prepare(Stable, cancellation);
+            var (_, target, _) = await Prepare(Stable, cancellation);
+            RequireOperation(operation, core, cancellation);
             await Pipe.Request(Stable, "stop", cancellation: cancellation);
             RequireConsent(cancellation);
             if (existing != null && existing.Target != target) throw new StableEndpointRecoveryException();
@@ -367,7 +447,7 @@ internal sealed partial class PublicSharing {
             Save(saved);
             if (saved.Tunnel == null) {
                 var tunnel = await provider.EnsureTunnel(saved.Name, cancellation);
-                SaveProviderFact(saved, saved with { Tunnel = tunnel });
+                SaveProviderFact(operation, saved, saved with { Tunnel = tunnel });
                 saved = saved with { Tunnel = tunnel };
             }
             RequireConsent(cancellation);
@@ -378,19 +458,23 @@ internal sealed partial class PublicSharing {
                 throw new IOException("The saved setup DNS record conflicts with the current reservation.");
             var setupAddress = saved.Current with { Record = saved.PendingSetupRecord ?? saved.Current.Record };
             var record = await provider.EnsureRecord(saved, setupAddress, cancellation);
-            SaveProviderFact(saved, saved with { PendingSetupRecord = record });
+            SaveProviderFact(operation, saved, saved with { PendingSetupRecord = record });
             saved = saved with { PendingSetupRecord = record };
             RequireConsent(cancellation);
             var connectorToken = await provider.Connector(saved.Tunnel, cancellation);
             RequireConsent(cancellation);
-            Credential(saved).SaveCredential(connectorToken);
+            await RunStorage(() => {
+                Credential(saved).SaveCredential(connectorToken);
+                return Task.FromResult(true);
+            }, cancellation);
+            RequireOperation(operation, core, cancellation);
             Save(saved with { Current = saved.Current with { Record = record }, PendingSetupRecord = null });
             Report("Ready to start");
         } catch (Exception error) {
             if (cancellation.IsCancellationRequested) return;
             if (await Stop(manual: false)) Report(Message(error));
         } finally {
-            providerBusy = false;
+            FinishProviderOperation(operation);
             if (ReferenceEquals(active, operation)) {
                 active = null;
                 owner = null;
@@ -413,13 +497,12 @@ internal sealed partial class PublicSharing {
         var connector = helper;
         var previousOrigin = origin;
         var previousGeneration = generation;
-        var operation = active ??= new CancellationTokenSource();
-        var cancellation = operation.Token;
-        owner = Pipe.Instance;
-        monitoring = true;
-        providerBusy = true;
+        var operation = active ?? BeginOperation();
+        using var rotation = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
+        var cancellation = rotation.Token;
+        var previousOwner = owner;
+        BeginProviderOperation(rotation);
         string? staged = null;
-        var commitSent = false;
         var cutover = false;
         Report("Checking the replacement address…");
         try {
@@ -439,25 +522,29 @@ internal sealed partial class PublicSharing {
             RequireConsent(cancellation);
             var record = await api.EnsureRecord(saved, candidate, cancellation);
             candidate = candidate with { Record = record };
-            SaveProviderFact(saved, saved with { Candidate = candidate });
+            SaveProviderFact(rotation, saved, saved with { Candidate = candidate });
             RequireConsent(cancellation);
             saved = saved with { Candidate = candidate };
             SharingLinks? replacement = null;
             if (connector != null) {
                 var prepared = await Prepare(Stable, cancellation);
-                if (prepared.Target != saved.Target) throw new StableEndpointRecoveryException();
+                RequireOperation(operation, previousOwner, cancellation);
                 staged = prepared.Generation;
+                if (prepared.Target != saved.Target) throw new StableEndpointRecoveryException();
                 var host = "https://" + candidate.Host;
-                var proof = await Pipe.Request(Stable, "stage", Args(("generation", staged), ("origin", host)), cancellation);
-                replacement = await ProveAndCommit(Stable, staged, host, connector, proof, cancellation, () => {
+                replacement = await StageAndCommit(Stable, staged, host, prepared.ExpiresAt, connector, cancellation, () => {
+                    if (connector.Lost) throw new IOException("The Cloudflare helper lost its connection during rotation.");
                     Save(saved = saved with { PendingCutover = true });
-                    commitSent = true;
+                    MarkRotationCommit(rotation);
                 });
+                RequireOperation(operation, previousOwner, cancellation);
+                RequireOwner(Stable, connector, cancellation);
                 generation = staged;
                 origin = host;
             }
             RequireConsent(cancellation);
             Save(saved = saved with { Current = candidate, Candidate = null, Retired = saved.Current, PendingCutover = false });
+            if (ReferenceEquals(committingRotation, rotation)) committingRotation = null;
             cutover = true;
             Report("New address reserved. Update bookmarks and client settings.", replacement);
             try { await Cleanup(api, saved, cancellation); }
@@ -466,26 +553,33 @@ internal sealed partial class PublicSharing {
             }
         } catch (Exception error) {
             if (cancellation.IsCancellationRequested) return;
-            if (commitSent && !cutover) {
+            if (ReferenceEquals(committingRotation, rotation) && !cutover) {
                 // Commit may already have retired the previous public generation.
                 await Stop(manual: false);
                 Report("The link is unavailable. Retry Regenerate to resume the saved replacement.");
             } else if (!cutover) {
-                if (staged != null) {
-                    try { await Pipe.Request(Stable, "revoke", Args(("generation", staged)), cancellation); }
-                    catch (Exception) { await Stop(manual: false); wasOnline = null; }
+                if (connector is { Alive: true, Lost: true }) {
+                    await Health();
+                    return;
                 }
-                if (wasOnline != null && previousOrigin != null && previousGeneration != null) {
+                if (connector != null && previousOrigin != null && previousGeneration != null) {
                     try {
-                        var status = await Pipe.Request(Stable, "status", cancellation: cancellation);
-                        wasOnline = await SharingProof.VerifyDiscovery(status, previousOrigin, Stable, previousGeneration, cancellation);
-                    } catch (Exception) { await Stop(manual: false); wasOnline = null; }
+                        void VerifyOwner() {
+                            RequireOwner(Stable, connector, cancellation);
+                            if (Pipe.Instance != previousOwner || generation != previousGeneration || origin != previousOrigin || connector.Lost)
+                                throw new IOException("The original Stable Link changed during rotation.");
+                        }
+                        wasOnline = await SharingRecovery.PreservePrevious(Pipe, staged, previousGeneration, previousOrigin,
+                            VerifyOwner, cancellation);
+                    } catch (Exception) when (!cancellation.IsCancellationRequested) {
+                        await Stop(manual: false);
+                        return;
+                    } catch (Exception) when (cancellation.IsCancellationRequested) { return; }
                 }
                 if (!cancellation.IsCancellationRequested) Report(Message(error), wasOnline);
             }
         } finally {
-            monitoring = false;
-            providerBusy = false;
+            FinishProviderOperation(rotation);
             if (helper == null && ReferenceEquals(active, operation)) {
                 active = null;
                 owner = null;
@@ -504,9 +598,15 @@ internal sealed partial class PublicSharing {
         Save(saved with { Retired = null });
     }
 
-    private async Task<SharingLinks> StageAndCommit(string mode, string id, string host, CloudflareHelper connector, CancellationToken cancellation) {
+    private async Task<SharingLinks> StageAndCommit(string mode, string id, string host, long expiresAt,
+        CloudflareHelper connector, CancellationToken cancellation, Action? committing = null) {
+        await SharingProof.AwaitPublication(host, expiresAt, cancellation);
+        RequireOwner(mode, connector, cancellation);
+        if (committing != null && connector.Lost)
+            throw new IOException("The Cloudflare helper lost its connection during rotation.");
+        SharingProof.StageBudget(expiresAt);
         var proof = await Pipe.Request(mode, "stage", Args(("generation", id), ("origin", host)), cancellation);
-        return await ProveAndCommit(mode, id, host, connector, proof, cancellation);
+        return await ProveAndCommit(mode, id, host, connector, proof, cancellation, committing);
     }
 
     private async Task<SharingLinks> ProveAndCommit(string mode, string id, string host, CloudflareHelper connector,
@@ -525,6 +625,12 @@ internal sealed partial class PublicSharing {
         RequireConsent(cancellation);
         if (owner != Pipe.Instance || !ReferenceEquals(helper, connector) || Mode != mode || !connector.Alive)
             throw new IOException("The Cloudflare helper or Switchboard runtime changed during verification.");
+    }
+
+    internal void RequireOperation(CancellationTokenSource operation, string? core, CancellationToken cancellation) {
+        RequireConsent(cancellation);
+        if (!ReferenceEquals(active, operation) || owner != core)
+            throw new OperationCanceledException("The owning Public Sharing operation changed.", cancellation);
     }
 
     private void RememberInstant(string host) {
@@ -553,10 +659,10 @@ internal sealed partial class PublicSharing {
                 (entry.Record == null || CloudflareAccount.Id(entry.Record)));
     }
 
-    private void SaveProviderFact(StableReservation expected, StableReservation value) {
+    private void SaveProviderFact(CancellationTokenSource operation, StableReservation expected, StableReservation value) {
         // A provider reply may arrive after opt-out. Attach the identity only to
         // the unchanged transaction so a later setup/recovery can resume it.
-        if (Reservation == expected) Save(value);
+        if (ReferenceEquals(providerOperation, operation) && Reservation == expected) Save(value);
     }
 
     private void Save(StableReservation value) => Settings.Atomic(ReservationFile, JsonSerializer.Serialize(value));

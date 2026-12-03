@@ -91,6 +91,37 @@ Require(SharingProof.InstantAnnouncement("| " + origin + " |") == origin, "A val
 foreach (var invalid in new[] { origin + ":443", origin + "/x", origin + "?q=1", "https://sub.domain.trycloudflare.com" })
     Require(SharingProof.InstantAnnouncement("| " + invalid + " |") == null, "An invalid Quick Tunnel was accepted.");
 
+long Expiry(int seconds = 20) => DateTimeOffset.UtcNow.AddSeconds(seconds).ToUnixTimeMilliseconds();
+foreach (var address in new[] { origin, "https://switchboard-fixture.example.test", "https://switchboard-replacement.example.test" }) {
+    var attempts = 0;
+    using var dns = new HttpClient(new Fixture((request, _) => {
+        Require(request.RequestUri!.Host == "cloudflare-dns.com" && request.RequestUri.AbsolutePath == "/dns-query" &&
+            request.RequestUri.Query == "?name=" + new Uri(address).Host + "&type=A" &&
+            request.Headers.Accept.Single().MediaType == "application/dns-json", "Unexpected DNS publication request.");
+        return new(HttpStatusCode.OK) {
+            Content = new StringContent(++attempts switch {
+                1 => """{"Status":3}""",
+                2 => """{"Status":0,"Answer":[{"type":5,"data":"edge.example.test."}]}""",
+                _ => """{"Status":0,"Answer":[{"type":1,"data":"192.0.2.1"}]}"""
+            })
+        };
+    }));
+    await SharingProof.AwaitPublication(address, Expiry(), default, dns);
+    Require(attempts == 3, "The publication gate accepted a negative answer or a CNAME alone.");
+}
+using (var unavailable = new HttpClient(new Fixture((_, _) => throw new HttpRequestException("DNS resolver unavailable"))))
+    await SharingProof.AwaitPublication(origin, Expiry(), default, unavailable);
+using (var expired = new HttpClient(new Fixture((_, _) => throw new Exception("Expired generation queried DNS"))))
+    await Reject<TimeoutException>(SharingProof.AwaitPublication(origin, Expiry(10), default, expired));
+using (var unpublished = new HttpClient(new Fixture((_, _) => new(HttpStatusCode.OK) { Content = new StringContent("""{"Status":3}""") })))
+    await Reject<TimeoutException>(SharingProof.AwaitPublication(origin, Expiry(11), default, unpublished));
+using (var cancelDns = new CancellationTokenSource())
+using (var cancelled = new HttpClient(new Fixture((_, _) => {
+    cancelDns.Cancel();
+    return new(HttpStatusCode.OK) { Content = new StringContent("""{"Status":0,"Answer":[{"type":1,"data":"192.0.2.1"}]}""") };
+})))
+    await Reject<OperationCanceledException>(SharingProof.AwaitPublication(origin, Expiry(), cancelDns.Token, cancelled));
+
 var staged = Json(new {
     generation = "fixture", probeUrl = origin + "/.well-known/switchboard-ingress-proof?challenge=fixture",
     expectedResponse = "proof", expiresAt = DateTimeOffset.UtcNow.AddSeconds(15).ToUnixTimeMilliseconds()
