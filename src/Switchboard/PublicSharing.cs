@@ -32,6 +32,7 @@ internal sealed partial class PublicSharing {
     private int failures;
     private int reconnectFailures;
     private long nextHealthCheck;
+    private readonly SemaphoreSlim storageWorker = new(1);
     internal string Mode => manager.Settings.SharingMode == Stable ? Stable : Instant;
     internal bool Auto => Mode == Instant ? manager.Settings.InstantSharingAuto : manager.Settings.StableSharingAuto;
     internal SharingLinks? Links { get; private set; }
@@ -100,20 +101,40 @@ internal sealed partial class PublicSharing {
         ReclaimConnectorFiles();
     }
 
-    private async Task<(string Generation, string Target)> Prepare(string mode, CancellationToken cancellation) {
+    private Task<T> RunStorage<T>(Func<Task<T>> work, CancellationToken cancellation) => Task.Run(async () => {
+        await storageWorker.WaitAsync(cancellation);
+        try {
+            cancellation.ThrowIfCancellationRequested();
+            return await work();
+        } finally { storageWorker.Release(); }
+    }, cancellation);
+
+    private async Task<(string Generation, string Target, long ExpiresAt)> Prepare(string mode, CancellationToken cancellation) {
         RequireConsent(cancellation);
-        using var id = SharingIdentity.Load(Root, File.Exists(Path.Combine(manager.Settings.DataPath, "public-ingress.json")));
-        Settings.Atomic(CaPath, id.Certificate);
-        var prepared = await Pipe.Request(mode, "prepare", Args(("cert", id.Certificate), ("key", id.Key), ("mode", mode)), cancellation);
+        var root = Root;
+        var caPath = CaPath;
+        var endpoint = Path.Combine(manager.Settings.DataPath, "public-ingress.json");
+        var identity = await RunStorage(() => {
+            using var id = SharingIdentity.Load(root, File.Exists(endpoint));
+            cancellation.ThrowIfCancellationRequested();
+            var certificate = id.Certificate;
+            Settings.Atomic(caPath, certificate);
+            return Task.FromResult((Certificate: certificate, Key: id.Key, Fingerprint: id.Fingerprint));
+        }, cancellation);
+        RequireConsent(cancellation);
+        var prepared = await Pipe.Request(mode, "prepare", Args(("cert", identity.Certificate), ("key", identity.Key), ("mode", mode)), cancellation);
         RequireConsent(cancellation);
         var target = SharingPipe.ReadString(prepared, "ingressUrl");
         var fingerprint = SharingPipe.ReadString(prepared, "fingerprint256")?.Replace(":", "", StringComparison.Ordinal);
         var idValue = SharingPipe.ReadString(prepared, "generation");
+        var expiry = SharingPipe.Field(prepared, "expiresAt");
         if (target == null || !Uri.TryCreate(target, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
             uri.Host != IPAddress.Loopback.ToString() || target != "https://127.0.0.1:" + uri.Port ||
-            !string.Equals(id.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(idValue))
+            !string.Equals(identity.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(idValue) ||
+            expiry.ValueKind != JsonValueKind.Number || !expiry.TryGetInt64(out var expiresAt) ||
+            expiresAt < 0 || expiresAt > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
             throw new IOException("Switchboard returned an unexpected private sharing endpoint.");
-        return (idValue, target);
+        return (idValue, target, expiresAt);
     }
 
     internal async Task Start(bool resetFailures = true, bool explicitStart = true) {
@@ -132,37 +153,49 @@ internal sealed partial class PublicSharing {
             RememberCore(cancellation);
             RequireConsent(cancellation);
             PrepareStorage();
-            var exe = await CloudflareHelper.Install(Root, cancellation);
-            var (candidate, target) = await Prepare(mode, cancellation);
+            var root = Root;
+            var exe = await RunStorage(() => CloudflareHelper.Install(root, cancellation), cancellation);
+            var (candidate, target, expiresAt) = await Prepare(mode, cancellation);
             RequireConsent(cancellation);
             generation = candidate;
             var saved = mode == Stable ? Reservation : null;
-            var token = saved == null ? null : Credential(saved).Read();
+            var token = saved == null ? null : await RunStorage(() => Task.FromResult(Credential(saved).Read()), cancellation);
+            RequireConsent(cancellation);
             if (mode == Stable && (saved == null || saved.Target != target || string.IsNullOrEmpty(token)))
                 throw new StableEndpointRecoveryException();
             var launch = Path.Combine(Root, $"owned-connector-{Guid.NewGuid():N}.exe");
-            policy.Write(policy.State with {
-                Connector = launch, ConnectorFile = null, ConnectorNotBefore = DateTime.UtcNow.Ticks, ConnectorProcess = null
-            });
             using var launchDirectory = WindowsRetentionTree.Pin(Root);
             var pendingLaunch = launch + ".pending";
-            File.Copy(exe, pendingLaunch);
-            var file = launchDirectory.ChildIdentity(Path.GetFileName(pendingLaunch))
-                ?? throw new IOException("The connector executable could not be identified.");
+            var pendingName = Path.GetFileName(pendingLaunch);
+            WindowsRetentionTree.Identity? file = null;
             try {
-                policy.Write(policy.State with { ConnectorFile = file, ConnectorNotBefore = File.GetCreationTimeUtc(pendingLaunch).Ticks });
+                await RunStorage(() => {
+                    File.Copy(exe, pendingLaunch);
+                    return Task.FromResult(true);
+                }, cancellation);
+                file = launchDirectory.ChildIdentity(pendingName)
+                    ?? throw new IOException("The connector executable could not be identified.");
+                RequireConsent(cancellation);
+                policy.Write(policy.State with {
+                    Connector = launch, ConnectorFile = file, ConnectorNotBefore = File.GetCreationTimeUtc(pendingLaunch).Ticks,
+                    ConnectorProcess = null
+                });
                 File.Move(pendingLaunch, launch);
             } finally {
-                launchDirectory.RemoveFile(Path.GetFileName(pendingLaunch), file);
+                file ??= launchDirectory.ChildIdentity(pendingName);
+                if (file != null) launchDirectory.RemoveFile(pendingName, file);
             }
             var connector = helper = new CloudflareHelper();
             connector.Start(launch, Root, target, CaPath, token);
             policy.Write(policy.State with { ConnectorProcess = connector.ProcessIdentity });
             Report("Checking the public address…");
-            var host = saved == null ? await connector.Origin.WaitAsync(TimeSpan.FromSeconds(30), cancellation) : "https://" + saved.Current.Host;
+            var announcementBudget = Math.Min(30_000,
+                expiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - SharingProof.StageReserveMilliseconds);
+            if (announcementBudget <= 0) throw new TimeoutException();
+            var host = saved == null ? await connector.Origin.WaitAsync(TimeSpan.FromMilliseconds(announcementBudget), cancellation) : "https://" + saved.Current.Host;
             RequireConsent(cancellation);
             if (mode == Instant) RememberInstant(host);
-            var links = await StageAndCommit(mode, candidate, host, connector, cancellation);
+            var links = await StageAndCommit(mode, candidate, host, expiresAt, connector, cancellation);
             RequireOwner(mode, connector, cancellation);
             origin = host;
             connector.MarkVerified();
@@ -352,13 +385,14 @@ internal sealed partial class PublicSharing {
             if (await provider.Domain(cancellation) != domain) throw new IOException("The verified domain changed. Review it again.");
             RequireConsent(cancellation);
             PrepareStorage();
-            await CloudflareHelper.Install(Root, cancellation);
+            var root = Root;
+            await RunStorage(() => CloudflareHelper.Install(root, cancellation), cancellation);
             RequireConsent(cancellation);
             var existing = Reservation;
             if (existing == null && File.Exists(ReservationFile)) throw new StableEndpointRecoveryException();
             if (existing != null && (existing.Account != account || existing.Zone != zone || existing.Domain != domain))
                 throw new IOException("Resume setup with the account and zone already reserved on this installation.");
-            var (_, target) = await Prepare(Stable, cancellation);
+            var (_, target, _) = await Prepare(Stable, cancellation);
             await Pipe.Request(Stable, "stop", cancellation: cancellation);
             RequireConsent(cancellation);
             if (existing != null && existing.Target != target) throw new StableEndpointRecoveryException();
@@ -383,7 +417,8 @@ internal sealed partial class PublicSharing {
             RequireConsent(cancellation);
             var connectorToken = await provider.Connector(saved.Tunnel, cancellation);
             RequireConsent(cancellation);
-            Credential(saved).SaveCredential(connectorToken);
+            await Task.Run(() => Credential(saved).SaveCredential(connectorToken), cancellation);
+            RequireConsent(cancellation);
             Save(saved with { Current = saved.Current with { Record = record }, PendingSetupRecord = null });
             Report("Ready to start");
         } catch (Exception error) {
@@ -448,8 +483,7 @@ internal sealed partial class PublicSharing {
                 if (prepared.Target != saved.Target) throw new StableEndpointRecoveryException();
                 staged = prepared.Generation;
                 var host = "https://" + candidate.Host;
-                var proof = await Pipe.Request(Stable, "stage", Args(("generation", staged), ("origin", host)), cancellation);
-                replacement = await ProveAndCommit(Stable, staged, host, connector, proof, cancellation, () => {
+                replacement = await StageAndCommit(Stable, staged, host, prepared.ExpiresAt, connector, cancellation, () => {
                     Save(saved = saved with { PendingCutover = true });
                     commitSent = true;
                 });
@@ -504,9 +538,12 @@ internal sealed partial class PublicSharing {
         Save(saved with { Retired = null });
     }
 
-    private async Task<SharingLinks> StageAndCommit(string mode, string id, string host, CloudflareHelper connector, CancellationToken cancellation) {
+    private async Task<SharingLinks> StageAndCommit(string mode, string id, string host, long expiresAt,
+        CloudflareHelper connector, CancellationToken cancellation, Action? committing = null) {
+        await SharingProof.AwaitPublication(host, expiresAt, cancellation);
+        RequireOwner(mode, connector, cancellation);
         var proof = await Pipe.Request(mode, "stage", Args(("generation", id), ("origin", host)), cancellation);
-        return await ProveAndCommit(mode, id, host, connector, proof, cancellation);
+        return await ProveAndCommit(mode, id, host, connector, proof, cancellation, committing);
     }
 
     private async Task<SharingLinks> ProveAndCommit(string mode, string id, string host, CloudflareHelper connector,

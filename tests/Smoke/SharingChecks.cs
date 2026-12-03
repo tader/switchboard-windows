@@ -23,11 +23,18 @@ internal static class SharingChecks {
         Settings.PrivateFolder(fixture);
         string? originId = null;
         try {
-            var first = SharingIdentity.Load(fixture, endpointExists: false);
-            var fingerprint = first.Fingerprint;
-            first.Dispose();
+            try {
+                using var missing = SharingIdentity.Load(fixture, endpointExists: true);
+                throw new Exception("A pinned endpoint silently acquired a replacement identity.");
+            } catch (StableEndpointRecoveryException) { }
+            string fingerprint;
+            using (var first = SharingIdentity.Load(fixture, endpointExists: false)) {
+                CheckNamedCurve(first.Certificate);
+                fingerprint = first.Fingerprint;
+            }
             originId = File.ReadAllText(Path.Combine(fixture, "origin-id"));
             using var restored = SharingIdentity.Load(fixture, endpointExists: true);
+            CheckNamedCurve(restored.Certificate);
             Require(restored.Fingerprint == fingerprint, "The Stable origin identity did not survive reload.");
 
             var app = new Application();
@@ -143,6 +150,15 @@ internal static class SharingChecks {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
         }
+    }
+
+    private static void CheckNamedCurve(string pem) {
+        using var certificate = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPem(pem);
+        var parameters = new System.Formats.Asn1.AsnReader(certificate.PublicKey.EncodedParameters.RawData,
+            System.Formats.Asn1.AsnEncodingRules.DER);
+        Require(certificate.PublicKey.Oid.Value == "1.2.840.10045.2.1" &&
+            parameters.ReadObjectIdentifier() == "1.2.840.10045.3.1.7" && !parameters.HasData,
+            "The origin certificate did not encode the P-256 curve as a named OID.");
     }
 
     private static void CheckQuitPolicy(string file, string stage, bool sessionOpen) {

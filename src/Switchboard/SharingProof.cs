@@ -12,6 +12,7 @@ internal sealed record SharingLinks(string Web, string Api, string Mcp);
 
 internal sealed class SharingProof {
     internal const string OriginServerName = "switchboard-ingress.local";
+    internal const int StageReserveMilliseconds = 10_000;
     private static readonly HttpClient PublicHttps = new(new HttpClientHandler {
         AllowAutoRedirect = false,
         UseCookies = false,
@@ -24,6 +25,47 @@ internal sealed class SharingProof {
             RegexOptions.CultureInvariant);
         return match.Success ? match.Groups[1].Value : null;
     }
+
+    internal static async Task AwaitPublication(string origin, long expiresAt, CancellationToken cancellation,
+        HttpClient? client = null) {
+        cancellation.ThrowIfCancellationRequested();
+        var host = new Uri(origin).IdnHost;
+        var url = new Uri("https://cloudflare-dns.com/dns-query?name=" + Uri.EscapeDataString(host) + "&type=A");
+        var remaining = Math.Min(50_000, expiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - StageReserveMilliseconds);
+        if (remaining <= 0) throw new TimeoutException();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(remaining));
+        try {
+            while (true) {
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                attempt.CancelAfter(TimeSpan.FromSeconds(3));
+                try {
+                    using var response = JsonDocument.Parse(await Read(client ?? PublicHttps, url, 16384, attempt.Token,
+                        "application/dns-json"));
+                    var status = SharingPipe.Field(response.RootElement, "Status");
+                    if (status.ValueKind != JsonValueKind.Number || !status.TryGetInt32(out var code) || code is not (0 or 3))
+                        break;
+                    var answers = SharingPipe.Field(response.RootElement, "Answer");
+                    if (code == 0 && answers.ValueKind == JsonValueKind.Array && answers.EnumerateArray().Any(IsAddress))
+                        break;
+                } catch (Exception error) when (error is HttpRequestException or JsonException or IOException ||
+                    error is OperationCanceledException && !deadline.IsCancellationRequested) {
+                    // Resolver unavailable. The native HTTPS proof still decides whether the route works.
+                    break;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), deadline.Token);
+            }
+            deadline.Token.ThrowIfCancellationRequested();
+        } catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) {
+            throw new TimeoutException();
+        }
+    }
+
+    private static bool IsAddress(JsonElement answer) =>
+        SharingPipe.Field(answer, "type") is { ValueKind: JsonValueKind.Number } type &&
+        type.TryGetInt32(out var value) && value == 1 &&
+        IPAddress.TryParse(SharingPipe.ReadString(answer, "data"), out var address) &&
+        address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
 
     internal static async Task<string> Attest(JsonElement staged, string origin, string generation,
         CancellationToken cancellation, HttpClient? client = null) {
@@ -90,9 +132,11 @@ internal sealed class SharingProof {
         return new(origin + "/", origin + "/api", origin + "/mcp");
     }
 
-    private static async Task<byte[]> Read(HttpClient client, Uri url, int limit, CancellationToken cancellation) {
+    private static async Task<byte[]> Read(HttpClient client, Uri url, int limit, CancellationToken cancellation,
+        string? accept = null) {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+        if (accept != null) request.Headers.Accept.ParseAdd(accept);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation);
         if (response.StatusCode != HttpStatusCode.OK)
             throw new HttpRequestException("The public HTTPS check did not return HTTP 200.", null, response.StatusCode);
