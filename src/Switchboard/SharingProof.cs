@@ -13,6 +13,10 @@ internal sealed record SharingLinks(string Web, string Api, string Mcp);
 internal sealed class SharingProof {
     internal const string OriginServerName = "switchboard-ingress.local";
     internal const int StageReserveMilliseconds = 10_000;
+    internal static long StageBudget(long expiresAt) {
+        var remaining = expiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - StageReserveMilliseconds;
+        return remaining > 0 ? remaining : throw new TimeoutException();
+    }
     private static readonly HttpClient PublicHttps = new(new HttpClientHandler {
         AllowAutoRedirect = false,
         UseCookies = false,
@@ -31,8 +35,7 @@ internal sealed class SharingProof {
         cancellation.ThrowIfCancellationRequested();
         var host = new Uri(origin).IdnHost;
         var url = new Uri("https://cloudflare-dns.com/dns-query?name=" + Uri.EscapeDataString(host) + "&type=A");
-        var remaining = Math.Min(50_000, expiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - StageReserveMilliseconds);
-        if (remaining <= 0) throw new TimeoutException();
+        var remaining = Math.Min(50_000, StageBudget(expiresAt));
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromMilliseconds(remaining));
         try {

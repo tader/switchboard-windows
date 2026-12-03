@@ -136,6 +136,9 @@ internal static class SharingChecks {
             await CheckUnreadableOwnershipFlags(fixture);
             await CheckLateUnreadableRecord(fixture);
             await CheckProvisionalInspectionFailure(fixture);
+            CheckPendingImageOwnership(fixture);
+            await CheckStoppedProviderOwnership(fixture);
+            Console.WriteLine("PASS: pending image ownership and Stop/retry fencing against a late provider completion.");
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
             CheckListenerSnapshotChanges();
@@ -150,6 +153,69 @@ internal static class SharingChecks {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
         }
+    }
+
+    private static async Task CheckStoppedProviderOwnership(string fixture) {
+        var folder = Path.Combine(fixture, "stopped-provider");
+        var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "State") };
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        using var original = new CancellationTokenSource();
+        using var successor = new CancellationTokenSource();
+        var heldRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sharing.BeginProviderOperation(original);
+        async Task ReleaseAfterRead() {
+            try { await heldRead.Task; }
+            finally { sharing.FinishProviderOperation(original); }
+        }
+        var stalled = ReleaseAfterRead();
+        try {
+            Require(sharing.InUse && await sharing.Stop() && original.IsCancellationRequested && !sharing.InUse && !stalled.IsCompleted,
+                "Confirmed Stop kept a stalled provider operation in control.");
+            sharing.Select("stable", clearAuto: false);
+            Require(sharing.Mode == "stable", "Confirmed Stop left mode selection unavailable.");
+            sharing.BeginProviderOperation(successor);
+            heldRead.SetResult();
+            await stalled;
+            Require(sharing.InUse && !successor.IsCancellationRequested, "A late provider completion released its successor.");
+        } finally {
+            heldRead.TrySetResult();
+            await stalled;
+            sharing.FinishProviderOperation(successor);
+        }
+        await Quit(manager);
+    }
+
+    private static void CheckPendingImageOwnership(string fixture) {
+        const string pending = "connector-fixture.pending";
+        const string published = "connector-fixture.exe";
+        var path = Path.Combine(fixture, pending);
+        using var directory = WindowsRetentionTree.Pin(fixture);
+        File.WriteAllText(path, "existing");
+        try {
+            using var unexpected = directory.CopyPendingImage(pending, new MemoryStream([1]), default);
+            throw new Exception("Image copy opened a pre-existing destination.");
+        } catch (IOException) { }
+        Require(File.ReadAllText(path) == "existing", "A pre-existing destination was modified.");
+        File.Delete(path);
+        using (var cancellation = new CancellationTokenSource()) {
+            cancellation.Cancel();
+            try {
+                using var unexpected = directory.CopyPendingImage(pending, new MemoryStream([1]), cancellation.Token);
+                throw new Exception("The cancelled image copy succeeded.");
+            } catch (OperationCanceledException) { }
+            Require(!File.Exists(path), "The cancelled copy left its owned destination behind.");
+        }
+        using (var image = directory.CopyPendingImage(pending, new MemoryStream([1, 2, 3]), default)) {
+            try {
+                File.Move(path, path + ".replacement");
+                throw new Exception("The pending image could be replaced during publication.");
+            } catch (IOException) { }
+            image.Publish(directory, published);
+        }
+        Require(!File.Exists(path) && File.ReadAllBytes(Path.Combine(fixture, published)).SequenceEqual(new byte[] { 1, 2, 3 }),
+            "Publication failed to move the exclusively created image.");
     }
 
     private static void CheckNamedCurve(string pem) {

@@ -1,10 +1,33 @@
 using System.IO;
+using System.Net.Http;
 using System.Text.Json;
 
 namespace Switchboard;
 
 internal static class SharingRecovery {
     internal sealed record Outcome(SharingLinks? Links, bool SuspensionConfirmed, Exception? Failure);
+
+    internal static async Task<SharingLinks> PreservePrevious(SharingPipe pipe, string? candidate, string generation,
+        string origin, Action requireOwner, CancellationToken cancellation, HttpClient? client = null) {
+        const string mode = "stable";
+        requireOwner();
+        var instance = pipe.Instance;
+        if (candidate == generation) throw new IOException("The candidate matches the active Stable Link.");
+        if (candidate != null) {
+            try {
+                await pipe.Request(mode, "revoke", new Dictionary<string, string> { ["generation"] = candidate }, cancellation);
+            } catch (IOException) {
+                // The core can expire the candidate before its revoke arrives.
+            }
+        }
+        requireOwner();
+        var status = await pipe.Request(mode, "status", cancellation: cancellation);
+        if (SharingPipe.ReadString(status, "instance") != instance)
+            throw new IOException("Switchboard returned a different runtime during rotation recovery.");
+        var links = await SharingProof.VerifyDiscovery(status, origin, mode, generation, cancellation, client);
+        requireOwner();
+        return links;
+    }
 
     internal static async Task<Outcome> Run(SharingPipe pipe, string mode, string generation,
         Func<JsonElement, Action, Task<SharingLinks>> proveAndCommit, CancellationToken cancellation) {
