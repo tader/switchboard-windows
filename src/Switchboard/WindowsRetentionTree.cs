@@ -191,6 +191,25 @@ internal sealed class WindowsRetentionTree : IDisposable {
 
     internal FileStream OpenRead(string name) => new(OpenRelative(name, 0x100081, 1, 0x40), FileAccess.Read);
     internal FileStream CreateFile(string name) => new(OpenRelative(name, 0x100182, 2, 0x40), FileAccess.Write);
+    internal WindowsRetentionTree CopyPendingImage(string name, Stream input, CancellationToken cancellation) {
+        var image = Child(name, 0x110182, 2, 0x42);
+        try {
+            var buffer = new byte[65536];
+            long offset = 0;
+            int count;
+            while ((count = input.Read(buffer)) != 0) {
+                cancellation.ThrowIfCancellationRequested();
+                RandomAccess.Write(image.handle, buffer.AsSpan(0, count), offset);
+                offset += count;
+            }
+            return image;
+        } catch {
+            using (image) image.DiscardPendingImage();
+            throw;
+        }
+    }
+
+    internal void DiscardPendingImage() => DeleteOpened();
     internal void WriteText(string name, string text) {
         using var stream = CreateFile(name);
         var bytes = Encoding.UTF8.GetBytes(text); stream.Write(bytes); stream.Flush(true);

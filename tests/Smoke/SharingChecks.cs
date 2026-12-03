@@ -23,11 +23,18 @@ internal static class SharingChecks {
         Settings.PrivateFolder(fixture);
         string? originId = null;
         try {
-            var first = SharingIdentity.Load(fixture, endpointExists: false);
-            var fingerprint = first.Fingerprint;
-            first.Dispose();
+            try {
+                using var missing = SharingIdentity.Load(fixture, endpointExists: true);
+                throw new Exception("A pinned endpoint silently acquired a replacement identity.");
+            } catch (StableEndpointRecoveryException) { }
+            string fingerprint;
+            using (var first = SharingIdentity.Load(fixture, endpointExists: false)) {
+                CheckNamedCurve(first.Certificate);
+                fingerprint = first.Fingerprint;
+            }
             originId = File.ReadAllText(Path.Combine(fixture, "origin-id"));
             using var restored = SharingIdentity.Load(fixture, endpointExists: true);
+            CheckNamedCurve(restored.Certificate);
             Require(restored.Fingerprint == fingerprint, "The Stable origin identity did not survive reload.");
 
             var app = new Application();
@@ -129,6 +136,12 @@ internal static class SharingChecks {
             await CheckUnreadableOwnershipFlags(fixture);
             await CheckLateUnreadableRecord(fixture);
             await CheckProvisionalInspectionFailure(fixture);
+            CheckPendingImageOwnership(fixture);
+            await CheckStoppedProviderOwnership(fixture);
+            await CheckSharingContinuations(fixture);
+            await CheckRotationCommitLoss(fixture);
+            await CheckCredentialWriteOrdering(fixture);
+            Console.WriteLine("PASS: pending image ownership, stale continuations, lost commit acknowledgement, and credential retry ordering.");
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
             CheckListenerSnapshotChanges();
@@ -143,6 +156,204 @@ internal static class SharingChecks {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
         }
+    }
+
+    private static async Task CheckSharingContinuations(string fixture) {
+        var folder = Path.Combine(fixture, "sharing-continuations");
+        var prefs = new Settings { StatePath = Path.Combine(folder, "State"), DataPath = Path.Combine(folder, "Data") };
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        var bridge = new { protocol = 2, priorityStop = true };
+        manager.Sharing.AcceptStatus(JsonSerializer.SerializeToElement(new {
+            @event = "status", ready = true, lifecycle = "open", sharingBridge = bridge,
+            sharing = new { protocol = 2, priorityStop = true, instance = "one", modes = new[] { "stable" }, ingress = "loopback-tls", proof = "manager-https-v2" }
+        }));
+        var original = sharing.BeginOperation();
+        var cancellation = original.Token;
+        var core = manager.Sharing.Instance;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var launches = 0;
+        var stages = 0;
+        var generation = "original";
+        async Task Resume(bool start) {
+            await release.Task;
+            try { sharing.RequireOperation(original, core, cancellation); }
+            catch (OperationCanceledException) { return; }
+            if (start) {
+                launches++;
+                stages++;
+            }
+            generation = "late";
+        }
+        var startResume = Resume(start: true);
+        var rotationResume = Resume(start: false);
+        Require(await sharing.Stop(), "Stop did not confirm before the dispatcher continuations resumed.");
+        var successor = sharing.BeginOperation();
+        generation = "successor";
+        release.SetResult();
+        await Task.WhenAll(startResume, rotationResume);
+        sharing.RequireOperation(successor, core, successor.Token);
+        Require(launches == 0 && stages == 0 && generation == "successor", "A stopped continuation changed successor state.");
+        await Quit(manager);
+    }
+
+    private static async Task CheckRotationCommitLoss(string fixture) {
+        var folder = Path.Combine(fixture, "rotation-commit-loss");
+        var prefs = new Settings { StatePath = Path.Combine(folder, "State"), DataPath = Path.Combine(folder, "Data") };
+        var reservation = Path.Combine(prefs.StatePath, "public-sharing", "stable.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(reservation)!);
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        using var rotation = new CancellationTokenSource();
+        sharing.BeginProviderOperation(rotation);
+        var bridge = new { protocol = 2, priorityStop = true };
+        var operations = new List<string>();
+        var state = "online";
+        SharingPipe pipe = null!;
+        pipe = new SharingPipe((message, _) => {
+            var request = JsonSerializer.SerializeToElement(message);
+            var operation = request.GetProperty("payload").GetProperty("operation").GetString()!;
+            operations.Add(operation);
+            if (operation == "commit") {
+                state = "replacement";
+                return Task.CompletedTask; // Core accepts commit while the acknowledgement is held.
+            }
+            Require(operation == "stop" && state == "replacement", "The interrupted rotation did not retire the replacement.");
+            state = "off";
+            pipe.AcceptResult(JsonSerializer.SerializeToElement(new {
+                requestId = request.GetProperty("requestId").GetString(), sharingBridge = bridge, instance = "one", state
+            }));
+            return Task.CompletedTask;
+        });
+        pipe.AcceptStatus(JsonSerializer.SerializeToElement(new {
+            @event = "status", ready = true, lifecycle = "open", sharingBridge = bridge,
+            sharing = new { protocol = 2, priorityStop = true, instance = "one", modes = new[] { "stable" }, ingress = "loopback-tls", proof = "manager-https-v2" }
+        }));
+        sharing.MarkRotationCommit(rotation);
+        var pending = pipe.Request("stable", "commit", cancellation: rotation.Token);
+        File.WriteAllText(reservation, "unreadable reservation");
+        Require(sharing.Reservation == null && !pending.IsCompleted && sharing.InterruptProviderOperation(rotation),
+            "Loss after commit required readable reservation metadata.");
+        var stopped = await pipe.Request("stable", "stop");
+        try {
+            await pending;
+            throw new Exception("The interrupted commit remained active.");
+        } catch (OperationCanceledException) { }
+        Require(operations.SequenceEqual(new[] { "commit", "stop" }) && stopped.GetProperty("state").GetString() == "off",
+            "The simulated core did not confirm global Stop.");
+        sharing.FinishProviderOperation(rotation);
+    }
+
+    private static async Task CheckCredentialWriteOrdering(string fixture) {
+        var folder = Path.Combine(fixture, "credential-order");
+        var prefs = new Settings { StatePath = Path.Combine(folder, "State"), DataPath = Path.Combine(folder, "Data") };
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        var first = sharing.BeginOperation();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var vault = new GithubTokenStore("Switchboard/CloudflareConnector/fixture-" + Guid.NewGuid().ToString("N"));
+        var oldWrite = sharing.RunStorage(() => {
+            started.SetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Fixture write was not released.");
+            vault.SaveCredential("original-fixture-token");
+            return Task.FromResult(true);
+        }, first.Token);
+        Task? retryWrite = null;
+        try {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Require(await sharing.Stop() && !oldWrite.IsCompleted, "Stop waited for the credential writer.");
+            var retry = sharing.BeginOperation();
+            retryWrite = sharing.RunStorage(() => {
+                vault.SaveCredential("retry-fixture-token");
+                return Task.FromResult(true);
+            }, retry.Token);
+            Require(await Task.WhenAny(retryWrite, Task.Delay(150)) != retryWrite,
+                "The retry wrote while the original still held the vault worker.");
+            release.Set();
+            await Task.WhenAll(oldWrite, retryWrite);
+            var stored = await sharing.RunStorage(() => Task.FromResult(vault.Read()), retry.Token);
+            Require(stored == "retry-fixture-token", "A late credential write overwrote the retry.");
+            await Quit(manager);
+        } finally {
+            release.Set();
+            try { await Task.WhenAll(oldWrite, retryWrite ?? Task.CompletedTask); }
+            finally { vault.Remove(); }
+        }
+    }
+
+    private static async Task CheckStoppedProviderOwnership(string fixture) {
+        var folder = Path.Combine(fixture, "stopped-provider");
+        var prefs = new Settings { DataPath = Path.Combine(folder, "Data"), StatePath = Path.Combine(folder, "State") };
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        using var original = new CancellationTokenSource();
+        using var successor = new CancellationTokenSource();
+        var heldRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sharing.BeginProviderOperation(original);
+        async Task ReleaseAfterRead() {
+            try { await heldRead.Task; }
+            finally { sharing.FinishProviderOperation(original); }
+        }
+        var stalled = ReleaseAfterRead();
+        try {
+            Require(sharing.InUse && await sharing.Stop() && original.IsCancellationRequested && !sharing.InUse && !stalled.IsCompleted,
+                "Confirmed Stop kept a stalled provider operation in control.");
+            sharing.Select("stable", clearAuto: false);
+            Require(sharing.Mode == "stable", "Confirmed Stop left mode selection unavailable.");
+            sharing.BeginProviderOperation(successor);
+            heldRead.SetResult();
+            await stalled;
+            Require(sharing.InUse && !successor.IsCancellationRequested, "A late provider completion released its successor.");
+        } finally {
+            heldRead.TrySetResult();
+            await stalled;
+            sharing.FinishProviderOperation(successor);
+        }
+        await Quit(manager);
+    }
+
+    private static void CheckPendingImageOwnership(string fixture) {
+        const string pending = "connector-fixture.pending";
+        const string published = "connector-fixture.exe";
+        var path = Path.Combine(fixture, pending);
+        using var directory = WindowsRetentionTree.Pin(fixture);
+        File.WriteAllText(path, "existing");
+        try {
+            using var unexpected = directory.CopyPendingImage(pending, new MemoryStream([1]), default);
+            throw new Exception("Image copy opened a pre-existing destination.");
+        } catch (IOException) { }
+        Require(File.ReadAllText(path) == "existing", "A pre-existing destination was modified.");
+        File.Delete(path);
+        using (var cancellation = new CancellationTokenSource()) {
+            cancellation.Cancel();
+            try {
+                using var unexpected = directory.CopyPendingImage(pending, new MemoryStream([1]), cancellation.Token);
+                throw new Exception("The cancelled image copy succeeded.");
+            } catch (OperationCanceledException) { }
+            Require(!File.Exists(path), "The cancelled copy left its owned destination behind.");
+        }
+        using (var image = directory.CopyPendingImage(pending, new MemoryStream([1, 2, 3]), default)) {
+            try {
+                File.Move(path, path + ".replacement");
+                throw new Exception("The pending image could be replaced during publication.");
+            } catch (IOException) { }
+            image.Publish(directory, published);
+        }
+        Require(!File.Exists(path) && File.ReadAllBytes(Path.Combine(fixture, published)).SequenceEqual(new byte[] { 1, 2, 3 }),
+            "Publication failed to move the exclusively created image.");
+    }
+
+    private static void CheckNamedCurve(string pem) {
+        using var certificate = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPem(pem);
+        var parameters = new System.Formats.Asn1.AsnReader(certificate.PublicKey.EncodedParameters.RawData,
+            System.Formats.Asn1.AsnEncodingRules.DER);
+        Require(certificate.PublicKey.Oid.Value == "1.2.840.10045.2.1" &&
+            parameters.ReadObjectIdentifier() == "1.2.840.10045.3.1.7" && !parameters.HasData,
+            "The origin certificate did not encode the P-256 curve as a named OID.");
     }
 
     private static void CheckQuitPolicy(string file, string stage, bool sessionOpen) {
