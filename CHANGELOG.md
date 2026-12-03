@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/tader/switchboard-windows/compare/v0.6.0...v0.6.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* wait for Cloudflare DNS before verifying public links ([#22](https://github.com/tader/switchboard-windows/issues/22)) ([c4f1b0c](https://github.com/tader/switchboard-windows/commit/c4f1b0cb099504d8384cc3a96ccb478eab14f234))
+
 ## [0.6.0](https://github.com/tader/switchboard-windows/compare/v0.5.0...v0.6.0) (2026-12-02)
 
 
