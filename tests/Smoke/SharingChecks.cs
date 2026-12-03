@@ -138,7 +138,10 @@ internal static class SharingChecks {
             await CheckProvisionalInspectionFailure(fixture);
             CheckPendingImageOwnership(fixture);
             await CheckStoppedProviderOwnership(fixture);
-            Console.WriteLine("PASS: pending image ownership and Stop/retry fencing against a late provider completion.");
+            await CheckSharingContinuations(fixture);
+            await CheckRotationCommitLoss(fixture);
+            await CheckCredentialWriteOrdering(fixture);
+            Console.WriteLine("PASS: pending image ownership, stale continuations, lost commit acknowledgement, and credential retry ordering.");
             await CheckUnassignedConnector(fixture);
             CheckProfileWriter();
             CheckListenerSnapshotChanges();
@@ -152,6 +155,132 @@ internal static class SharingChecks {
         } finally {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
+        }
+    }
+
+    private static async Task CheckSharingContinuations(string fixture) {
+        var folder = Path.Combine(fixture, "sharing-continuations");
+        var prefs = new Settings { StatePath = Path.Combine(folder, "State"), DataPath = Path.Combine(folder, "Data") };
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        var bridge = new { protocol = 2, priorityStop = true };
+        manager.Sharing.AcceptStatus(JsonSerializer.SerializeToElement(new {
+            @event = "status", ready = true, lifecycle = "open", sharingBridge = bridge,
+            sharing = new { protocol = 2, priorityStop = true, instance = "one", modes = new[] { "stable" }, ingress = "loopback-tls", proof = "manager-https-v2" }
+        }));
+        var original = sharing.BeginOperation();
+        var cancellation = original.Token;
+        var core = manager.Sharing.Instance;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var launches = 0;
+        var stages = 0;
+        var generation = "original";
+        async Task Resume(bool start) {
+            await release.Task;
+            try { sharing.RequireOperation(original, core, cancellation); }
+            catch (OperationCanceledException) { return; }
+            if (start) {
+                launches++;
+                stages++;
+            }
+            generation = "late";
+        }
+        var startResume = Resume(start: true);
+        var rotationResume = Resume(start: false);
+        Require(await sharing.Stop(), "Stop did not confirm before the dispatcher continuations resumed.");
+        var successor = sharing.BeginOperation();
+        generation = "successor";
+        release.SetResult();
+        await Task.WhenAll(startResume, rotationResume);
+        sharing.RequireOperation(successor, core, successor.Token);
+        Require(launches == 0 && stages == 0 && generation == "successor", "A stopped continuation changed successor state.");
+        await Quit(manager);
+    }
+
+    private static async Task CheckRotationCommitLoss(string fixture) {
+        var folder = Path.Combine(fixture, "rotation-commit-loss");
+        var prefs = new Settings { StatePath = Path.Combine(folder, "State"), DataPath = Path.Combine(folder, "Data") };
+        var reservation = Path.Combine(prefs.StatePath, "public-sharing", "stable.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(reservation)!);
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        using var rotation = new CancellationTokenSource();
+        sharing.BeginProviderOperation(rotation);
+        var bridge = new { protocol = 2, priorityStop = true };
+        var operations = new List<string>();
+        var state = "online";
+        SharingPipe pipe = null!;
+        pipe = new SharingPipe((message, _) => {
+            var request = JsonSerializer.SerializeToElement(message);
+            var operation = request.GetProperty("payload").GetProperty("operation").GetString()!;
+            operations.Add(operation);
+            if (operation == "commit") {
+                state = "replacement";
+                return Task.CompletedTask; // Core accepts commit while the acknowledgement is held.
+            }
+            Require(operation == "stop" && state == "replacement", "The interrupted rotation did not retire the replacement.");
+            state = "off";
+            pipe.AcceptResult(JsonSerializer.SerializeToElement(new {
+                requestId = request.GetProperty("requestId").GetString(), sharingBridge = bridge, instance = "one", state
+            }));
+            return Task.CompletedTask;
+        });
+        pipe.AcceptStatus(JsonSerializer.SerializeToElement(new {
+            @event = "status", ready = true, lifecycle = "open", sharingBridge = bridge,
+            sharing = new { protocol = 2, priorityStop = true, instance = "one", modes = new[] { "stable" }, ingress = "loopback-tls", proof = "manager-https-v2" }
+        }));
+        sharing.MarkRotationCommit(rotation);
+        var pending = pipe.Request("stable", "commit", cancellation: rotation.Token);
+        File.WriteAllText(reservation, "unreadable reservation");
+        Require(sharing.Reservation == null && !pending.IsCompleted && sharing.InterruptProviderOperation(rotation),
+            "Loss after commit required readable reservation metadata.");
+        var stopped = await pipe.Request("stable", "stop");
+        try {
+            await pending;
+            throw new Exception("The interrupted commit remained active.");
+        } catch (OperationCanceledException) { }
+        Require(operations.SequenceEqual(new[] { "commit", "stop" }) && stopped.GetProperty("state").GetString() == "off",
+            "The simulated core did not confirm global Stop.");
+        sharing.FinishProviderOperation(rotation);
+    }
+
+    private static async Task CheckCredentialWriteOrdering(string fixture) {
+        var folder = Path.Combine(fixture, "credential-order");
+        var prefs = new Settings { StatePath = Path.Combine(folder, "State"), DataPath = Path.Combine(folder, "Data") };
+        using var manager = new Manager(prefs, _ => { }, folder);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        var first = sharing.BeginOperation();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var vault = new GithubTokenStore("Switchboard/CloudflareConnector/fixture-" + Guid.NewGuid().ToString("N"));
+        var oldWrite = sharing.RunStorage(() => {
+            started.SetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Fixture write was not released.");
+            vault.SaveCredential("original-fixture-token");
+            return Task.FromResult(true);
+        }, first.Token);
+        Task? retryWrite = null;
+        try {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Require(await sharing.Stop() && !oldWrite.IsCompleted, "Stop waited for the credential writer.");
+            var retry = sharing.BeginOperation();
+            retryWrite = sharing.RunStorage(() => {
+                vault.SaveCredential("retry-fixture-token");
+                return Task.FromResult(true);
+            }, retry.Token);
+            Require(await Task.WhenAny(retryWrite, Task.Delay(150)) != retryWrite,
+                "The retry wrote while the original still held the vault worker.");
+            release.Set();
+            await Task.WhenAll(oldWrite, retryWrite);
+            var stored = await sharing.RunStorage(() => Task.FromResult(vault.Read()), retry.Token);
+            Require(stored == "retry-fixture-token", "A late credential write overwrote the retry.");
+            await Quit(manager);
+        } finally {
+            release.Set();
+            try { await Task.WhenAll(oldWrite, retryWrite ?? Task.CompletedTask); }
+            finally { vault.Remove(); }
         }
     }
 
