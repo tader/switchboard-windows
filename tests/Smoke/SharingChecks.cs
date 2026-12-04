@@ -21,13 +21,17 @@ internal static class SharingChecks {
     }
 
     private static Hyperlink CheckMacRemoteCredit(IEnumerable<FrameworkElement> content) {
-        const string attribution = "Switchboard’s Cloudflare tunnel support was inspired by Federico Viticci’s MacRemote.";
-        var credit = content.OfType<TextBlock>().Single(block => block.Text == attribution);
+        const string prefix = "Switchboard’s Cloudflare tunnel support was inspired by Federico Viticci’s ";
+        var credit = content.OfType<TextBlock>().SingleOrDefault(block =>
+            block.Inlines.FirstInline is Run run && run.Text == prefix)
+            ?? throw new Exception("The MacRemote attribution is missing.");
         Require(credit.IsVisible && credit.TextWrapping == TextWrapping.Wrap && credit.ActualHeight > credit.FontSize * 2,
             "The MacRemote attribution did not wrap at the minimum settings width.");
-        var link = credit.Inlines.OfType<Hyperlink>().Single();
-        Require(link.Inlines.OfType<Run>().Single().Text == "MacRemote" &&
-            link.NavigateUri.AbsoluteUri == "https://www.macstories.net/stories/macremote-connect-any-agent-to-your-macs-tools-now-free-and-open-source/" &&
+        var inlines = credit.Inlines.ToArray();
+        if (inlines is not [Run { Text: prefix }, Hyperlink link, Run { Text: "." }])
+            throw new Exception("The MacRemote attribution lost its inline link or closing punctuation.");
+        Require(link.Inlines.ToArray() is [Run { Text: "MacRemote" }] &&
+            link.NavigateUri?.AbsoluteUri == "https://www.macstories.net/stories/macremote-connect-any-agent-to-your-macs-tools-now-free-and-open-source/" &&
             KeyboardNavigation.GetIsTabStop(link), "The MacRemote hyperlink lost its label, destination, or tab stop.");
         return link;
     }
