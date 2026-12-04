@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/tader/switchboard-windows/compare/v0.6.1...v0.6.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* retain keyboard focus in Windows Public Sharing ([0fac358](https://github.com/tader/switchboard-windows/commit/0fac3580317823cab5d99ed9eeb28190a2e0f587))
+
 ## [0.6.1](https://github.com/tader/switchboard-windows/compare/v0.6.0...v0.6.1) (2026-12-03)
 
 
