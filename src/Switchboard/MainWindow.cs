@@ -182,8 +182,11 @@ public sealed partial class MainWindow : Window {
                 (manager.PublicSharing.Enabled || !publicSharingPanel.IsAncestorOf(field))) return;
             if (!forceBody && Keyboard.FocusedElement is PasswordBox entry && body.IsAncestorOf(entry) &&
                 (manager.PublicSharing.Enabled || !body.Children.Contains(publicSharingPanel))) return;
-            var sharingFocus = (Keyboard.FocusedElement as FrameworkElement) is { } focused && publicSharingPanel.IsAncestorOf(focused)
-                ? AutomationProperties.GetAutomationId(focused) : null;
+            var sharingFocus = Keyboard.FocusedElement switch {
+                Hyperlink link when link == sharingCreditLink && body.Children.Contains(publicSharingPanel) => "SharingCredit",
+                FrameworkElement focused when publicSharingPanel.IsAncestorOf(focused) => AutomationProperties.GetAutomationId(focused),
+                _ => null
+            };
             var experimentalFocus = Keyboard.FocusedElement is FrameworkElement focus &&
                 body.IsAncestorOf(focus) &&
                 AutomationProperties.GetAutomationId(focus).StartsWith("Experimental", StringComparison.Ordinal)
@@ -214,7 +217,7 @@ public sealed partial class MainWindow : Window {
                         });
                     }
                 }
-                if (manager.PublicSharing.Enabled) RenderPublicSharing();
+                if (manager.PublicSharing.Enabled) RenderPublicSharing(dark);
                 else {
                     publicSharingPanel.Children.Clear();
                     sharingControls.Clear();
@@ -401,8 +404,15 @@ public sealed partial class MainWindow : Window {
         Grid.SetColumn(save,1);
         body.Children.Add(row);
 
-        var link = new Hyperlink(new Run("Create GitHub token…")) {
-            NavigateUri=new Uri("https://github.com/settings/personal-access-tokens/new"),
+        var linkLine = new TextBlock { FontSize=14, Margin=new Thickness(0,6,0,6) };
+        linkLine.Inlines.Add(ExternalLink("Create GitHub token…", "https://github.com/settings/personal-access-tokens/new", dark));
+        body.Children.Add(linkLine);
+        if (tokenError != null) LiveMessage(tokenError,body);
+    }
+
+    private Hyperlink ExternalLink(string label, string url, bool dark) {
+        var link = new Hyperlink(new Run(label)) {
+            NavigateUri=new Uri(url),
             Focusable=true,
             Foreground=SystemParameters.HighContrast ? SystemColors.HotTrackBrush :
                 new SolidColorBrush(dark ? Color.FromRgb(126,187,255) : Color.FromRgb(0,93,179))
@@ -412,10 +422,7 @@ public sealed partial class MainWindow : Window {
             try { Manager.OpenUrl(e.Uri.AbsoluteUri); }
             catch(Exception error) { System.Windows.MessageBox.Show(this,error.Message,"Switchboard"); }
         };
-        var linkLine = new TextBlock { FontSize=14, Margin=new Thickness(0,6,0,6) };
-        linkLine.Inlines.Add(link);
-        body.Children.Add(linkLine);
-        if (tokenError != null) LiveMessage(tokenError,body);
+        return link;
     }
     bool CanSaveAdvanced => !manager.Running && !manager.Busy && edits.Count>0;
 

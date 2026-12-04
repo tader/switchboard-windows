@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using CheckBox = System.Windows.Controls.CheckBox;
 using GroupBox = System.Windows.Controls.GroupBox;
 using Label = System.Windows.Controls.Label;
@@ -16,6 +17,7 @@ public sealed partial class MainWindow {
 
     private readonly StackPanel publicSharingPanel = new();
     private FrameworkElement? publicSharingHeading;
+    private Hyperlink? sharingCreditLink;
     private readonly Dictionary<string, FrameworkElement> sharingControls = new(StringComparer.Ordinal);
     private string? sharingNotice;
     private string? lastSharingStatus;
@@ -40,6 +42,10 @@ public sealed partial class MainWindow {
     private void RestoreSharingFocus(string id) {
         if (!body.Children.Contains(publicSharingPanel)) return;
         UpdateLayout();
+        if (id == "SharingCredit" && sharingCreditLink is { } link) {
+            System.Windows.Input.FocusManager.SetFocusedElement(this, link);
+            if (!IsActive || link.Focus()) return;
+        }
         if (TryFocus(id) || TryFocus("SharingStop") || TryFocus("SharingStart") ||
             TryFocus("SharingMode" + manager.PublicSharing.Mode)) return;
         TryFocus("SharingHeading");
@@ -52,7 +58,7 @@ public sealed partial class MainWindow {
         }
     }
 
-    private void RenderPublicSharing() {
+    private void RenderPublicSharing(bool dark) {
         var sharing = manager.PublicSharing;
         var epoch = sharing.ConsentEpoch;
         var panel = publicSharingPanel;
@@ -102,6 +108,13 @@ public sealed partial class MainWindow {
             SharingText(reservation.PendingCutover
                 ? "The previous replacement could not be confirmed. Retry Regenerate before starting this link."
                 : "Reserved address · " + reservation.Current.Host, panel);
+
+        var credit = SharingText("Switchboard’s Cloudflare tunnel support was inspired by Federico Viticci’s ", panel);
+        var creditLink = ExternalLink("MacRemote",
+            "https://www.macstories.net/stories/macremote-connect-any-agent-to-your-macs-tools-now-free-and-open-source/", dark);
+        sharingCreditLink = creditLink;
+        credit.Inlines.Add(creditLink);
+        credit.Inlines.Add(new Run("."));
 
         if (!CloudflareHelper.Supported)
             SharingText("The Cloudflare helper is supported on Windows x64. Windows ARM64 qualification is pending.", panel);

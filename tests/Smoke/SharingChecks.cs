@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Switchboard;
@@ -17,6 +18,18 @@ internal static class SharingChecks {
         Require(Thread.CurrentThread.GetApartmentState() == ApartmentState.STA, "The sharing fixture requires STA.");
         var dispatcher = Dispatcher.CurrentDispatcher;
         wait(dispatcher.InvokeAsync(() => RunAsync(descendants)).Task.Unwrap());
+    }
+
+    private static Hyperlink CheckMacRemoteCredit(IEnumerable<FrameworkElement> content) {
+        const string attribution = "Switchboard’s Cloudflare tunnel support was inspired by Federico Viticci’s MacRemote.";
+        var credit = content.OfType<TextBlock>().Single(block => block.Text == attribution);
+        Require(credit.IsVisible && credit.TextWrapping == TextWrapping.Wrap && credit.ActualHeight > credit.FontSize * 2,
+            "The MacRemote attribution did not wrap at the minimum settings width.");
+        var link = credit.Inlines.OfType<Hyperlink>().Single();
+        Require(link.Inlines.OfType<Run>().Single().Text == "MacRemote" &&
+            link.NavigateUri.AbsoluteUri == "https://www.macstories.net/stories/macremote-connect-any-agent-to-your-macs-tools-now-free-and-open-source/" &&
+            KeyboardNavigation.GetIsTabStop(link), "The MacRemote hyperlink lost its label, destination, or tab stop.");
+        return link;
     }
 
     private static async Task RunAsync(Func<DependencyObject, IEnumerable<DependencyObject>> descendants) {
@@ -75,6 +88,15 @@ internal static class SharingChecks {
                 "Instant Link lifetime was not disclosed.");
             Require(content.OfType<TextBlock>().Any(label => label.Text == "For live event streams, use Custom Domain Link."),
                 "The Instant Link transport limit was not disclosed.");
+            var credit = CheckMacRemoteCredit(content);
+            Require(credit.Focus(), "The MacRemote hyperlink cannot receive keyboard focus.");
+            window.Refresh();
+            window.UpdateLayout();
+            content = descendants(window).OfType<FrameworkElement>().ToArray();
+            credit = CheckMacRemoteCredit(content);
+            Require(System.Windows.Input.FocusManager.GetFocusedElement(window) == credit &&
+                (!window.IsActive || Keyboard.FocusedElement == credit),
+                "Refreshing Public Sharing lost focus on the MacRemote hyperlink.");
             var start = content.OfType<Button>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingStart");
             Require(!start.IsEnabled && !content.Any(element => AutomationProperties.GetAutomationId(element).StartsWith("SharingCopy")),
                 "An unsupported local runtime exposed Start or Copy.");
@@ -84,6 +106,7 @@ internal static class SharingChecks {
             window.UpdateLayout();
             content = descendants(window).OfType<FrameworkElement>().ToArray();
             var custom = content.OfType<RadioButton>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingModestable");
+            CheckMacRemoteCredit(content);
             Require(custom.IsChecked == true && Equals(custom.Content, "Custom Domain Link") &&
                 new RadioButtonAutomationPeer(custom).GetName() == "Custom Domain Link",
                 "The saved named mode lost its visible or accessible Custom Domain Link label.");
