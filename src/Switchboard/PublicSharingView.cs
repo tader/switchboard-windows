@@ -38,10 +38,18 @@ public sealed partial class MainWindow {
     }
 
     private void RestoreSharingFocus(string id) {
-        if (sharingControls.TryGetValue(id, out var control) && control.IsEnabled) control.Focus();
-        else if (sharingControls.TryGetValue("SharingStop", out var stop) && stop.IsEnabled) stop.Focus();
-        else if (sharingControls.TryGetValue("SharingStart", out var start) && start.IsEnabled) start.Focus();
-        else publicSharingHeading?.Focus();
+        if (!body.Children.Contains(publicSharingPanel)) return;
+        UpdateLayout();
+        if (TryFocus(id) || TryFocus("SharingStop") || TryFocus("SharingStart") ||
+            TryFocus("SharingMode" + manager.PublicSharing.Mode)) return;
+        TryFocus("SharingHeading");
+
+        bool TryFocus(string target) {
+            if (!sharingControls.TryGetValue(target, out var control) || !control.IsEnabled ||
+                !control.IsVisible || !control.Focusable) return false;
+            System.Windows.Input.FocusManager.SetFocusedElement(this, control);
+            return !IsActive || control.Focus();
+        }
     }
 
     private void RenderPublicSharing() {
@@ -179,6 +187,7 @@ public sealed partial class MainWindow {
                 try { if (sharing.Allows(epoch)) SelectSharing(mode, epoch); }
                 catch { sharingNotice = "Could not save link type. Try again."; }
                 Refresh();
+                RestoreSharingFocus("SharingMode" + sharing.Mode);
             };
         }
 
@@ -363,8 +372,12 @@ public sealed partial class MainWindow {
                 }
             } finally { button.IsEnabled = true; }
         });
-        var confirmed = dialog.ShowDialog() == true;
-        input.Clear();
+        bool confirmed;
+        try { confirmed = dialog.ShowDialog() == true; }
+        finally {
+            input.Clear();
+            RestoreSharingFocus("SharingStart");
+        }
         if (confirmed && sharing.Allows(epoch) && domain != null && secret != null &&
             ConfirmSharing("Confirm Cloudflare domain",
                 $"Domain · {domain}\n\nSwitchboard creates a tunnel and reserves a generated address on this domain.", "Set up Custom Domain Link") && sharing.Allows(epoch))

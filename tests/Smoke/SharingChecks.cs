@@ -78,13 +78,18 @@ internal static class SharingChecks {
             var start = content.OfType<Button>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingStart");
             Require(!start.IsEnabled && !content.Any(element => AutomationProperties.GetAutomationId(element).StartsWith("SharingCopy")),
                 "An unsupported local runtime exposed Start or Copy.");
-            manager.PublicSharing.Select("stable", clearAuto: false);
+            var customOption = content.OfType<RadioButton>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingModestable");
+            customOption.Focus();
+            customOption.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             window.UpdateLayout();
             content = descendants(window).OfType<FrameworkElement>().ToArray();
             var custom = content.OfType<RadioButton>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingModestable");
             Require(custom.IsChecked == true && Equals(custom.Content, "Custom Domain Link") &&
                 new RadioButtonAutomationPeer(custom).GetName() == "Custom Domain Link",
                 "The saved named mode lost its visible or accessible Custom Domain Link label.");
+            Require(System.Windows.Input.FocusManager.GetFocusedElement(window) == custom &&
+                (!window.IsActive || Keyboard.FocusedElement == custom),
+                "Selecting a link type did not restore focus to the rebuilt radio button.");
             const string disclosure = "Use a Cloudflare account with permission to manage tunnels in that account and DNS for your domain on Cloudflare. Switchboard assigns an address on that domain. It stays reserved when you stop sharing or restart your computer and works while sharing is online. When Regenerate replaces the address, the previous address stops serving Switchboard.";
             Require(content.OfType<TextBlock>().SingleOrDefault(label => label.Text == disclosure)?.TextWrapping == TextWrapping.Wrap &&
                 content.OfType<Button>().Any(button => AutomationProperties.GetAutomationId(button) == "SharingStart" &&
