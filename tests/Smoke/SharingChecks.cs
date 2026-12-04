@@ -6,6 +6,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -63,17 +64,38 @@ internal static class SharingChecks {
             content = descendants(window).OfType<FrameworkElement>().ToArray();
             var heading = content.Single(element => AutomationProperties.GetAutomationId(element) == "SharingHeading");
             Require(AutomationProperties.GetHeadingLevel(heading) == AutomationHeadingLevel.Level2, "Public sharing lacks a semantic heading.");
+            Require(AutomationProperties.GetName(heading) == "Public Sharing, experimental" &&
+                content.OfType<TextBlock>().Any(label => label.Text == "Experimental"),
+                "Public Sharing lost its visible or accessible Experimental label.");
             Require(Keyboard.FocusedElement == heading || System.Windows.Input.FocusManager.GetFocusedElement(window) == heading,
                 "The tray destination did not move focus into Public sharing.");
             var instant = content.OfType<RadioButton>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingModeinstant");
             Require(instant.IsChecked == true && instant.Focus(), "Instant Link is not the keyboard-accessible default.");
             Require(content.OfType<TextBlock>().Any(label => label.Text.Contains("Every fresh start creates a new URL")),
                 "Instant Link lifetime was not disclosed.");
-            Require(content.OfType<TextBlock>().Any(label => label.Text == "For live event streams, use Stable Link."),
+            Require(content.OfType<TextBlock>().Any(label => label.Text == "For live event streams, use Custom Domain Link."),
                 "The Instant Link transport limit was not disclosed.");
             var start = content.OfType<Button>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingStart");
             Require(!start.IsEnabled && !content.Any(element => AutomationProperties.GetAutomationId(element).StartsWith("SharingCopy")),
                 "An unsupported local runtime exposed Start or Copy.");
+            var customOption = content.OfType<RadioButton>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingModestable");
+            customOption.Focus();
+            customOption.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            window.UpdateLayout();
+            content = descendants(window).OfType<FrameworkElement>().ToArray();
+            var custom = content.OfType<RadioButton>().Single(button => AutomationProperties.GetAutomationId(button) == "SharingModestable");
+            Require(custom.IsChecked == true && Equals(custom.Content, "Custom Domain Link") &&
+                new RadioButtonAutomationPeer(custom).GetName() == "Custom Domain Link",
+                "The saved named mode lost its visible or accessible Custom Domain Link label.");
+            Require(System.Windows.Input.FocusManager.GetFocusedElement(window) == custom &&
+                (!window.IsActive || Keyboard.FocusedElement == custom),
+                "Selecting a link type did not restore focus to the rebuilt radio button.");
+            const string disclosure = "Use a Cloudflare account with permission to manage tunnels in that account and DNS for your domain on Cloudflare. Switchboard assigns an address on that domain. It stays reserved when you stop sharing or restart your computer and works while sharing is online. When Regenerate replaces the address, the previous address stops serving Switchboard.";
+            Require(content.OfType<TextBlock>().SingleOrDefault(label => label.Text == disclosure)?.TextWrapping == TextWrapping.Wrap &&
+                content.OfType<Button>().Any(button => AutomationProperties.GetAutomationId(button) == "SharingStart" &&
+                    Equals(button.Content, "Set up Custom Domain Link…") && !button.IsEnabled),
+                "The named mode lacks its wrapped disclosure or expected setup action.");
+            manager.PublicSharing.Select("instant", clearAuto: false);
             Require(!prefs.InstantSharingAuto && !prefs.StableSharingAuto, "Public sharing autostart should default Off.");
             var label = new TextBlock { Text = "MCP endpoint" };
             const string address = "https://switchboard-fixture.example.test/mcp";

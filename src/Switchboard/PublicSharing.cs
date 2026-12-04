@@ -423,7 +423,7 @@ internal sealed partial class PublicSharing {
         var cancellation = operation.Token;
         var core = owner;
         BeginProviderOperation(operation);
-        Report("Setting up Stable Link…");
+        Report("Setting up Custom Domain Link…");
         try {
             RememberCore(cancellation);
             var provider = CloudflareAccount.Connect(account, zone, token, authorize: () => RequireConsent(cancellation));
@@ -672,7 +672,7 @@ internal sealed partial class PublicSharing {
         values.ToDictionary(value => value.Name, value => value.Value);
 
     private static string Message(Exception error) => error switch {
-        StableEndpointRecoveryException => "Stable Link needs local recovery of its saved endpoint and TLS identity.",
+        StableEndpointRecoveryException => "Custom Domain Link needs local recovery of its saved endpoint and TLS identity.",
         TimeoutException => "The public sharing request timed out.",
         System.Net.Http.HttpRequestException => "The public HTTPS or Cloudflare request failed. Check connectivity and retry.",
         IOException => error.Message,

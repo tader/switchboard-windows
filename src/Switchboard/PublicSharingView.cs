@@ -12,6 +12,8 @@ using TextBox = System.Windows.Controls.TextBox;
 namespace Switchboard;
 
 public sealed partial class MainWindow {
+    private const string CustomDomainLinkDescription = "Use a Cloudflare account with permission to manage tunnels in that account and DNS for your domain on Cloudflare. Switchboard assigns an address on that domain. It stays reserved when you stop sharing or restart your computer and works while sharing is online. When Regenerate replaces the address, the previous address stops serving Switchboard.";
+
     private readonly StackPanel publicSharingPanel = new();
     private FrameworkElement? publicSharingHeading;
     private readonly Dictionary<string, FrameworkElement> sharingControls = new(StringComparer.Ordinal);
@@ -36,10 +38,18 @@ public sealed partial class MainWindow {
     }
 
     private void RestoreSharingFocus(string id) {
-        if (sharingControls.TryGetValue(id, out var control) && control.IsEnabled) control.Focus();
-        else if (sharingControls.TryGetValue("SharingStop", out var stop) && stop.IsEnabled) stop.Focus();
-        else if (sharingControls.TryGetValue("SharingStart", out var start) && start.IsEnabled) start.Focus();
-        else publicSharingHeading?.Focus();
+        if (!body.Children.Contains(publicSharingPanel)) return;
+        UpdateLayout();
+        if (TryFocus(id) || TryFocus("SharingStop") || TryFocus("SharingStart") ||
+            TryFocus("SharingMode" + manager.PublicSharing.Mode)) return;
+        TryFocus("SharingHeading");
+
+        bool TryFocus(string target) {
+            if (!sharingControls.TryGetValue(target, out var control) || !control.IsEnabled ||
+                !control.IsVisible || !control.Focusable) return false;
+            System.Windows.Input.FocusManager.SetFocusedElement(this, control);
+            return !IsActive || control.Focus();
+        }
     }
 
     private void RenderPublicSharing() {
@@ -83,11 +93,11 @@ public sealed partial class MainWindow {
         panel.Children.Add(types);
         var instant = sharing.Mode == "instant";
         AddMode("Instant Link", "instant", instant);
-        AddMode("Stable Link", "stable", !instant);
+        AddMode("Custom Domain Link", "stable", !instant);
         SharingText(instant
             ? "Quick to set up. You don’t need a Cloudflare account or domain. Every fresh start creates a new URL, including after stopping, relaunching the helper, restarting your computer, or choosing Regenerate. The previous URL stops working."
-            : "Requires a Cloudflare account, a domain managed by Cloudflare, and permission to edit tunnels in that account and DNS for that domain. Your URL stays the same when you stop and start sharing, reopen Switchboard, or restart your computer. It works while sharing is online. Regenerate replaces it.", panel);
-        if (instant) SharingText("For live event streams, use Stable Link.", panel);
+            : CustomDomainLinkDescription, panel);
+        if (instant) SharingText("For live event streams, use Custom Domain Link.", panel);
         else if (sharing.Reservation is { } reservation)
             SharingText(reservation.PendingCutover
                 ? "The previous replacement could not be confirmed. Retry Regenerate before starting this link."
@@ -108,7 +118,7 @@ public sealed partial class MainWindow {
                     var next = instant ? "stable" : "instant";
                     var consequence = instant
                         ? "Your Instant Link will expire. If you switch back later, you’ll get a new URL."
-                        : "Your Stable Link address stays reserved. It is offline until you switch back and start it.";
+                        : "Your Custom Domain Link address stays reserved. It is offline until you switch back and start it.";
                     if (!ConfirmSharing("Change link type", "Switching stops sharing and disconnects active users. Update Web UI bookmarks, API base URLs, MCP client settings and any provider callback URLs that use the old address.\n\n" + consequence, "Stop and switch", safeDefault: true)) return;
                     if (!ChooseSwitchAutostart(next, out var clear)) return;
                     if (sharing.Allows(epoch) && await sharing.Stop() && sharing.Allows(epoch)) {
@@ -117,10 +127,10 @@ public sealed partial class MainWindow {
                     }
                 }, sharing.CanStop);
         } else if (!instant && sharing.Reservation?.Current.Record == null) {
-            AddAction("SharingStart", "Set up Stable Link…",
+            AddAction("SharingStart", "Set up Custom Domain Link…",
                 () => sharing.Allows(epoch) ? SetupStableSharing() : Task.CompletedTask, sharing.Available);
         } else {
-            AddAction("SharingStart", instant ? "Start Instant Link" : "Start Stable Link", async () => {
+            AddAction("SharingStart", instant ? "Start Instant Link" : "Start Custom Domain Link", async () => {
                 if (!sharing.Allows(epoch)) return;
                 sharingNotice = null;
                 await sharing.Start();
@@ -134,7 +144,7 @@ public sealed partial class MainWindow {
                     "Replacing this address retires the previous URL. Update Web UI bookmarks, API base URLs, MCP client settings and provider callback URLs that use it.", "Regenerate", safeDefault: true)) return;
                 if (!sharing.Allows(epoch)) return;
                 if (instant) await sharing.Regenerate(null);
-                else if (ReadSharingToken(pendingCleanup ? "Retry Cloudflare cleanup" : "Regenerate Stable Link") is { } token && sharing.Allows(epoch))
+                else if (ReadSharingToken(pendingCleanup ? "Retry Cloudflare cleanup" : "Regenerate Custom Domain Link") is { } token && sharing.Allows(epoch))
                     await sharing.Regenerate(token);
             }, sharing.Available);
         }
@@ -177,6 +187,7 @@ public sealed partial class MainWindow {
                 try { if (sharing.Allows(epoch)) SelectSharing(mode, epoch); }
                 catch { sharingNotice = "Could not save link type. Try again."; }
                 Refresh();
+                RestoreSharingFocus("SharingMode" + sharing.Mode);
             };
         }
 
@@ -318,7 +329,8 @@ public sealed partial class MainWindow {
         var sharing = manager.PublicSharing;
         var epoch = sharing.ConsentEpoch;
         if (!sharing.Allows(epoch)) return;
-        var (dialog, panel) = SharingDialog("Set up Stable Link");
+        var (dialog, panel) = SharingDialog("Set up Custom Domain Link");
+        SharingText(CustomDomainLinkDescription, panel);
         var account = new TextBox { Text = sharing.Reservation?.Account ?? setupAccount, MaxLength = 32 };
         var zone = new TextBox { Text = sharing.Reservation?.Zone ?? setupZone, MaxLength = 32 };
         var accountLabel = new Label { Content = "Account ID", Target = account };
@@ -360,11 +372,15 @@ public sealed partial class MainWindow {
                 }
             } finally { button.IsEnabled = true; }
         });
-        var confirmed = dialog.ShowDialog() == true;
-        input.Clear();
+        bool confirmed;
+        try { confirmed = dialog.ShowDialog() == true; }
+        finally {
+            input.Clear();
+            RestoreSharingFocus("SharingStart");
+        }
         if (confirmed && sharing.Allows(epoch) && domain != null && secret != null &&
             ConfirmSharing("Confirm Cloudflare domain",
-                $"Domain · {domain}\n\nSwitchboard creates a tunnel and reserves a generated address on this domain.", "Set up Stable Link") && sharing.Allows(epoch))
+                $"Domain · {domain}\n\nSwitchboard creates a tunnel and reserves a generated address on this domain.", "Set up Custom Domain Link") && sharing.Allows(epoch))
             await sharing.Setup(setupAccount, setupZone, secret, domain);
     }
 }

@@ -110,4 +110,4 @@ internal sealed class SharingPipe(Func<object, CancellationToken, Task> send) {
 }
 
 internal sealed class StableEndpointRecoveryException() :
-    IOException("Stable Link needs local recovery of its saved endpoint and TLS identity.");
+    IOException("Custom Domain Link needs local recovery of its saved endpoint and TLS identity.");
