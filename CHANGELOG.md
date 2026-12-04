@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3](https://github.com/tader/switchboard-windows/compare/v0.6.2...v0.6.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* credit MacRemote in Public Sharing settings ([31f2dfe](https://github.com/tader/switchboard-windows/commit/31f2dfe231feedef93891cfc366a8d5ad6f27d27))
+
 ## [0.6.2](https://github.com/tader/switchboard-windows/compare/v0.6.1...v0.6.2) (2026-12-04)
 
 
