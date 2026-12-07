@@ -157,8 +157,40 @@ public sealed partial class MainWindow {
                     EditStableSharing(reserved);
                 return Task.CompletedTask;
             }, sharing.CanEditStableSettings);
-            if (sharing.PendingStableSettingsChange)
-                SharingText("A Cloudflare change is pending. Reopen Edit Cloudflare Settings and retry with the same account and zone.", panel);
+            if (sharing.PendingStableSettingsChange) {
+                SharingText("Retry the pending change with the same account and zone, or abandon it to make Regenerate available again.", panel);
+                AddAction("SharingAbandonCloudflare", "Abandon pending change…", () => {
+                    if (!ConfirmSharing("Abandon pending Cloudflare change",
+                        "Switchboard will keep the reserved address and its saved credentials. You can finish cleaning up any temporary Cloudflare resources separately.",
+                        "Abandon change", safeDefault: true)) return Task.CompletedTask;
+                    try {
+                        if (sharing.Allows(epoch)) sharing.AbandonStableSettings();
+                    } catch (Exception error) {
+                        sharingNotice = error is System.IO.IOException ? error.Message :
+                            "Could not abandon the change. The recovery record was kept.";
+                        Refresh();
+                    }
+                    RestoreSharingFocus(sharing.PendingStableSettingsChange ? "SharingAbandonCloudflare" : "SharingEditCloudflare");
+                    return Task.CompletedTask;
+                }, sharing.CanAbandonStableSettings);
+            }
+            foreach (var abandoned in sharing.AbandonedStableChanges()) {
+                var id = "SharingAbandonedCleanup" + abandoned.Version.ToString("N");
+                AddAction(id, $"Clean up abandoned change on {abandoned.Draft.Domain}…", async () => {
+                    var token = ManagementToken(abandoned.Draft, "Clean up abandoned Cloudflare change");
+                    if (token == null || !sharing.Allows(epoch)) return;
+                    sharingNotice = null;
+                    try { await sharing.CleanAbandonedStableChange(abandoned.Version, token); }
+                    catch (Exception error) {
+                        if (!sharing.Allows(epoch)) return;
+                        sharingNotice = error is System.IO.IOException ? error.Message :
+                            "Could not finish Cloudflare cleanup. The recovery record was kept.";
+                    }
+                    Refresh();
+                    RestoreSharingFocus(sharing.AbandonedStableChanges().Any(item => item.Version == abandoned.Version)
+                        ? id : "SharingEditCloudflare");
+                }, sharing.Available);
+            }
             if (sharing.Reservation is { } saved && (saved.PriorOwner != null || saved.Retired != null))
                 AddAction("SharingCloudflareCleanup", "Finish Cloudflare cleanup…", async () => {
                     if (!sharing.Allows(epoch)) return;

@@ -68,18 +68,22 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
     }
 
     internal async Task RetireTunnel(StableReservation reservation, string retainedTunnel, string caPath,
-        CancellationToken cancellation) {
+        CancellationToken cancellation, bool unpublished = false) {
+        var matches = await FindTunnels(reservation.Name, cancellation);
+        if (unpublished && reservation.Tunnel == null && matches.Length == 0) return;
+        if (unpublished && reservation.Tunnel == null && matches.Length == 1) {
+            var id = Required(matches[0], "id");
+            if (!Guid.TryParseExact(id, "D", out _)) throw new IOException("Cloudflare returned an invalid tunnel ID.");
+            reservation = reservation with { Tunnel = id };
+        }
         if (reservation.Tunnel == null || string.Equals(reservation.Tunnel, retainedTunnel, StringComparison.OrdinalIgnoreCase))
             throw new IOException("The previous Cloudflare tunnel is still in use by the reserved link.");
         var path = $"{Tunnels}/{reservation.Tunnel}";
-        var live = await Send(HttpMethod.Get, Tunnels + "?is_deleted=false&name=" + Uri.EscapeDataString(reservation.Name), null, cancellation);
-        if (live.ValueKind != JsonValueKind.Array) throw new IOException("Cloudflare returned an invalid tunnel list.");
-        var matches = live.EnumerateArray().Where(item => SharingPipe.ReadString(item, "name") == reservation.Name).ToArray();
         if (matches.Length != 0) {
             if (matches.Length != 1 || Required(matches[0], "id") != reservation.Tunnel)
                 throw new IOException("The previous Cloudflare tunnel changed ownership.");
             await VerifyTunnel(reservation, cancellation);
-            await VerifyDedicatedRoute(reservation, caPath, cancellation);
+            await VerifyDedicatedRoute(reservation, caPath, cancellation, allowEmpty: unpublished);
             var routes = await Send(HttpMethod.Get,
                 $"accounts/{account}/teamnet/routes?tunnel_id={reservation.Tunnel}&is_deleted=false&per_page=1",
                 null, cancellation);
@@ -95,9 +99,17 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
         }
     }
 
-    internal async Task VerifyDedicatedRoute(StableReservation reservation, string caPath, CancellationToken cancellation) {
+    private async Task<JsonElement[]> FindTunnels(string name, CancellationToken cancellation) {
+        var live = await Send(HttpMethod.Get, Tunnels + "?is_deleted=false&name=" + Uri.EscapeDataString(name), null, cancellation);
+        if (live.ValueKind != JsonValueKind.Array) throw new IOException("Cloudflare returned an invalid tunnel list.");
+        return live.EnumerateArray().Where(item => SharingPipe.ReadString(item, "name") == name).ToArray();
+    }
+
+    internal async Task VerifyDedicatedRoute(StableReservation reservation, string caPath, CancellationToken cancellation,
+        bool allowEmpty = false) {
         var configuration = await Send(HttpMethod.Get, $"{Tunnels}/{reservation.Tunnel}/configurations", null, cancellation);
         var ingress = SharingPipe.Field(SharingPipe.Field(configuration, "config"), "ingress");
+        if (allowEmpty && ingress.ValueKind == JsonValueKind.Array && ingress.GetArrayLength() == 0) return;
         if (ingress.ValueKind != JsonValueKind.Array || ingress.GetArrayLength() != 2 ||
             SharingPipe.ReadString(ingress[0], "hostname") != reservation.Current.Host ||
             SharingPipe.ReadString(ingress[0], "service") != reservation.Target ||
@@ -126,7 +138,7 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
             throw new IOException("The DNS write probe could not be verified.");
     }
 
-    private async Task<bool> RemoveProbe(string host, string marker, string? recordedId, Action<string?> rememberId,
+    internal async Task<bool> RemoveProbe(string host, string marker, string? recordedId, Action<string?> rememberId,
         CancellationToken cancellation) {
         var records = await RecordsFor(host, cancellation);
         if (records.Length == 0) return false;

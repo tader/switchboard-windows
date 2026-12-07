@@ -8,6 +8,8 @@ internal sealed partial class PublicSharing {
     private sealed record SettingsTransaction(StableReservation Original, StableReservation Draft, Guid Version, string? ProbeRecord = null);
 
     private string SettingsTransactionFile => Path.Combine(Root, "stable-settings.json");
+    private string AbandonedSettingsFile(Guid version) => Path.Combine(Root, $"stable-abandoned-{version:N}.json");
+    internal sealed record AbandonedStableChange(Guid Version, StableReservation Draft);
 
     internal bool CanEditStableSettings => Available && Mode == Stable && !providerBusy && !stopping &&
         (!InUse || Links != null) &&
@@ -46,8 +48,12 @@ internal sealed partial class PublicSharing {
         var tokenCancellation = operation.Token;
         void CheckCurrent() {
             tokenCancellation.ThrowIfCancellationRequested();
-            if (!Allows(epoch) || Reservation != expected || Mode != Stable)
+            if (!Allows(epoch) || Reservation != expected || Mode != Stable || !ReferenceEquals(providerOperation, operation))
                 throw new IOException("The reserved link changed. Reopen Cloudflare settings.");
+        }
+        void Record(SettingsTransaction value) {
+            CheckCurrent();
+            WriteSettingsTransaction(value);
         }
 
         BeginProviderOperation(operation);
@@ -74,7 +80,7 @@ internal sealed partial class PublicSharing {
                         ConnectorVersion: version, ExplicitStart: true, PriorOwner: expected)
                     : expected with { ManagementVersion = version };
                 transaction = new(expected, draft, version);
-                WriteSettingsTransaction(transaction);
+                Record(transaction);
             }
 
             var candidate = transaction.Draft;
@@ -82,7 +88,7 @@ internal sealed partial class PublicSharing {
                 if (!File.Exists(CaPath)) throw new StableEndpointRecoveryException();
                 if (candidate.Tunnel == null) {
                     candidate = candidate with { Tunnel = await api.EnsureTunnel(candidate.Name, tokenCancellation) };
-                    WriteSettingsTransaction(transaction = transaction with { Draft = candidate });
+                    Record(transaction = transaction with { Draft = candidate });
                 }
                 await api.VerifyTunnel(candidate, tokenCancellation);
                 await api.Configure(candidate, [candidate.Current], CaFile, tokenCancellation);
@@ -90,7 +96,7 @@ internal sealed partial class PublicSharing {
                 candidate = candidate with { Current = candidate.Current with {
                     Record = await api.EnsureRecord(candidate, candidate.Current, tokenCancellation)
                 } };
-                WriteSettingsTransaction(transaction = transaction with { Draft = candidate });
+                Record(transaction = transaction with { Draft = candidate });
                 var connectorToken = await api.Connector(candidate.Tunnel!, tokenCancellation);
                 StageCredential(Credential(candidate), connectorToken);
             } else {
@@ -99,7 +105,7 @@ internal sealed partial class PublicSharing {
                 await api.Connector(expected.Tunnel!, tokenCancellation);
                 var marker = "switchboard-verify-" + transaction.Version.ToString("N");
                 await api.WriteProbe(marker + "." + domain, marker, transaction.ProbeRecord,
-                    id => WriteSettingsTransaction(transaction = transaction with { ProbeRecord = id }), tokenCancellation);
+                    id => Record(transaction = transaction with { ProbeRecord = id }), tokenCancellation);
             }
 
             CheckCurrent();
@@ -120,14 +126,95 @@ internal sealed partial class PublicSharing {
         }
     }
 
-    private SettingsTransaction? LoadSettingsTransaction() {
-        if (!File.Exists(SettingsTransactionFile)) return null;
-        var saved = JsonSerializer.Deserialize<SettingsTransaction>(File.ReadAllText(SettingsTransactionFile));
+    private SettingsTransaction? LoadSettingsTransaction(string? path = null) {
+        string json;
+        try { json = File.ReadAllText(path ?? SettingsTransactionFile); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        var saved = JsonSerializer.Deserialize<SettingsTransaction>(json);
         if (saved == null || !ValidReservation(saved.Original) || !ValidReservation(saved.Draft) ||
             saved.Draft.ManagementVersion != saved.Version ||
             (saved.ProbeRecord != null && !CloudflareAccount.Id(saved.ProbeRecord)))
             throw new IOException("The pending Cloudflare settings change could not be read.");
         return saved;
+    }
+
+    internal bool CanAbandonStableSettings => Enabled && Mode == Stable && !providerBusy && !stopping &&
+        PendingStableSettingsChange;
+
+    internal void AbandonStableSettings() {
+        if (!CanAbandonStableSettings) throw new IOException("The pending Cloudflare change is no longer available.");
+        var transaction = LoadSettingsTransaction() ?? throw new IOException("The pending Cloudflare change could not be read.");
+        if (Reservation is not { } current || (transaction.Original with { ExplicitStart = current.ExplicitStart }) != current ||
+            transaction.Version == current.ManagementVersion)
+            throw new IOException("The pending change no longer matches the reserved address. Its recovery record was kept.");
+
+        // Rename in the same directory so a restart sees either the editable change or its cleanup record.
+        File.Move(SettingsTransactionFile, AbandonedSettingsFile(transaction.Version));
+        Report("Pending Cloudflare change abandoned. The reserved address was kept.", Links);
+        manager.Notify();
+    }
+
+    internal IEnumerable<AbandonedStableChange> AbandonedStableChanges() {
+        if (!Directory.Exists(Root)) yield break;
+        foreach (var path in Directory.EnumerateFiles(Root, "stable-abandoned-*.json")) {
+            SettingsTransaction? transaction;
+            try { transaction = LoadSettingsTransaction(path); }
+            catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { continue; }
+            if (transaction != null && path == AbandonedSettingsFile(transaction.Version))
+                yield return new(transaction.Version, transaction.Draft);
+        }
+    }
+
+    internal async Task CleanAbandonedStableChange(Guid version, string token, HttpClient? transport = null) {
+        if (!Enabled || Mode != Stable || providerBusy || stopping || Reservation is not { Tunnel: not null } current)
+            throw new IOException("Cloudflare cleanup is unavailable. Try again from Public sharing.");
+        var path = AbandonedSettingsFile(version);
+        var transaction = LoadSettingsTransaction(path);
+        if (transaction == null || transaction.Version != version)
+            throw new IOException("The abandoned Cloudflare change could not be read.");
+        var draft = transaction.Draft;
+        var replacement = transaction.Original.Name != draft.Name;
+        var selected = new[] { current, current.PriorOwner }.OfType<StableReservation>().ToArray();
+        if (selected.Any(saved => saved.ManagementVersion == version || saved.ConnectorVersion == version ||
+            (replacement && (saved.Name == draft.Name || (draft.Tunnel != null &&
+                string.Equals(saved.Tunnel, draft.Tunnel, StringComparison.OrdinalIgnoreCase))))))
+            throw new IOException("The abandoned change overlaps with a reserved link. Its recovery record was kept.");
+
+        using var operation = new CancellationTokenSource();
+        var cancellation = operation.Token;
+        var epoch = ConsentEpoch;
+        void CheckCurrent() {
+            cancellation.ThrowIfCancellationRequested();
+            if (!Allows(epoch) || Mode != Stable || Reservation != current || !ReferenceEquals(providerOperation, operation))
+                throw new IOException("The reserved link changed. Try Cloudflare cleanup again.");
+        }
+        BeginProviderOperation(operation);
+        try {
+            var api = CloudflareAccount.Connect(draft.Account, draft.Zone, token, transport, CheckCurrent);
+            if (await api.Domain(cancellation) != draft.Domain)
+                throw new IOException("Cloudflare could not verify the abandoned change’s original domain.");
+            if (replacement) {
+                if (draft.ConnectorVersion != version || draft.PriorOwner != transaction.Original)
+                    throw new IOException("The abandoned replacement ownership could not be verified.");
+                await api.RetireTunnel(draft, current.Tunnel, CaFile, cancellation, unpublished: true);
+                CheckCurrent();
+                if (draft.Tunnel != null) Credential(draft).Remove();
+            } else {
+                var marker = "switchboard-verify-" + version.ToString("N");
+                await api.RemoveProbe(marker + "." + draft.Domain, marker, transaction.ProbeRecord,
+                    id => {
+                        CheckCurrent();
+                        Settings.Atomic(path, JsonSerializer.Serialize(transaction with { ProbeRecord = id }));
+                    }, cancellation);
+            }
+            CheckCurrent();
+            ManagementCredential(draft, version).Remove();
+            File.Delete(path);
+            Report("Abandoned Cloudflare change cleaned up.", Links);
+        } finally {
+            FinishProviderOperation(operation);
+            manager.Notify();
+        }
     }
 
     private void WriteSettingsTransaction(SettingsTransaction transaction) =>

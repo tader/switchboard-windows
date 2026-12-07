@@ -239,12 +239,27 @@ internal static class SharingChecks {
             } catch (IOException) { }
             Require(sharing.Reservation == original && provider.Probe == null,
                 "A failed DNS write selected a new credential or changed the reserved link.");
+            Require(sharing.PendingStableSettingsChange, "The failed edit did not leave a recovery record.");
+            sharing.AbandonStableSettings();
+            var abandoned = sharing.AbandonedStableChanges().Single();
+            Require(!sharing.PendingStableSettingsChange && sharing.Reservation == original,
+                "Abandoning the edit left Regenerate blocked or changed the selected reservation.");
+            try {
+                await sharing.CleanAbandonedStableChange(abandoned.Version, " ", client);
+                throw new Exception("Abandoned cleanup accepted an invalid token.");
+            } catch (IOException) { }
+            Require(sharing.AbandonedStableChanges().Single() == abandoned && !sharing.PendingStableSettingsChange,
+                "Failed cleanup lost the recovery record or blocked Regenerate again.");
             provider.AllowWrite = true;
             await sharing.UpdateStableSettings(original, account, zone, "accepted-token", original.Domain, default, client);
             var committed = rotated = sharing.Reservation ?? throw new Exception("The saved reservation disappeared after rotation.");
             Require(committed.ManagementVersion != null && (committed with { ManagementVersion = null }) == original &&
                 PublicSharing.ReadManagementCredential(committed) == "accepted-token" && provider.Probe == null,
                 "Rotation changed the reservation or left the provider probe behind.");
+            await sharing.CleanAbandonedStableChange(abandoned.Version, "accepted-token", client);
+            Require(!sharing.AbandonedStableChanges().Any() && sharing.Reservation == committed &&
+                PublicSharing.ReadManagementCredential(committed) == "accepted-token",
+                "Cleaning abandoned provider resources disturbed the selected credential.");
             var newZone = new string('d', 32);
             try {
                 await sharing.UpdateStableSettings(committed, account, newZone, "accepted-token", "new.example.test", default, client);
