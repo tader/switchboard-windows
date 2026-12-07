@@ -8,8 +8,11 @@ using System.Text.RegularExpressions;
 namespace Switchboard;
 
 internal sealed record StableAddress(string Host, string? Record = null);
+internal sealed record StableCutover(string Instance, string PreviousGeneration, string CandidateGeneration);
 internal sealed record StableReservation(string Account, string Zone, string Domain, string Name,
-    string Target, string? Tunnel, StableAddress Current, StableAddress? Candidate = null, StableAddress? Retired = null, bool PendingCutover = false, string? PendingSetupRecord = null);
+    string Target, string? Tunnel, StableAddress Current, StableAddress? Candidate = null, StableAddress? Retired = null, bool PendingCutover = false, string? PendingSetupRecord = null,
+    Guid? ManagementVersion = null, Guid? ConnectorVersion = null, bool ExplicitStart = false,
+    StableReservation? PriorOwner = null, StableCutover? Cutover = null);
 
 internal sealed class CloudflareAccount(string account, string zone, string token, HttpClient client, Action? authorize) {
     private static readonly HttpClient Api = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
@@ -55,6 +58,91 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
             !value.Any(char.IsWhiteSpace) ? value : throw new IOException("Cloudflare returned an invalid connector token.");
     }
 
+    internal async Task VerifyTunnel(StableReservation reservation, CancellationToken cancellation) {
+        var tunnel = await Send(HttpMethod.Get, $"{Tunnels}/{reservation.Tunnel}", null, cancellation);
+        if (Required(tunnel, "id") != reservation.Tunnel || Required(tunnel, "name") != reservation.Name ||
+            !string.Equals(Required(tunnel, "account_tag"), reservation.Account, StringComparison.OrdinalIgnoreCase) ||
+            Required(tunnel, "config_src") != "cloudflare" ||
+            SharingPipe.Field(tunnel, "deleted_at").ValueKind != JsonValueKind.Null)
+            throw new IOException("The saved Cloudflare tunnel could not be verified.");
+    }
+
+    internal async Task RetireTunnel(StableReservation reservation, string retainedTunnel, string caPath,
+        CancellationToken cancellation) {
+        if (reservation.Tunnel == null || string.Equals(reservation.Tunnel, retainedTunnel, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The previous Cloudflare tunnel is still in use by the reserved link.");
+        var path = $"{Tunnels}/{reservation.Tunnel}";
+        var live = await Send(HttpMethod.Get, Tunnels + "?is_deleted=false&name=" + Uri.EscapeDataString(reservation.Name), null, cancellation);
+        if (live.ValueKind != JsonValueKind.Array) throw new IOException("Cloudflare returned an invalid tunnel list.");
+        var matches = live.EnumerateArray().Where(item => SharingPipe.ReadString(item, "name") == reservation.Name).ToArray();
+        if (matches.Length != 0) {
+            if (matches.Length != 1 || Required(matches[0], "id") != reservation.Tunnel)
+                throw new IOException("The previous Cloudflare tunnel changed ownership.");
+            await VerifyTunnel(reservation, cancellation);
+            await VerifyDedicatedRoute(reservation, caPath, cancellation);
+            var routes = await Send(HttpMethod.Get,
+                $"accounts/{account}/teamnet/routes?tunnel_id={reservation.Tunnel}&is_deleted=false&per_page=1",
+                null, cancellation);
+            if (routes.ValueKind != JsonValueKind.Array || routes.GetArrayLength() != 0)
+                throw new IOException("The previous tunnel still has private network routes. Review them before retrying.");
+            var connections = await Send(HttpMethod.Get, path + "/connections", null, cancellation);
+            if (connections.ValueKind != JsonValueKind.Array || connections.GetArrayLength() != 0)
+                throw new IOException("The previous tunnel still has connectors. Stop them before retrying.");
+            await DeleteRecord(reservation, reservation.Current, cancellation, requireUnchanged: true);
+            await Send(HttpMethod.Delete, path, null, cancellation);
+        } else {
+            await DeleteRecord(reservation, reservation.Current, cancellation, requireUnchanged: true);
+        }
+    }
+
+    internal async Task VerifyDedicatedRoute(StableReservation reservation, string caPath, CancellationToken cancellation) {
+        var configuration = await Send(HttpMethod.Get, $"{Tunnels}/{reservation.Tunnel}/configurations", null, cancellation);
+        var ingress = SharingPipe.Field(SharingPipe.Field(configuration, "config"), "ingress");
+        if (ingress.ValueKind != JsonValueKind.Array || ingress.GetArrayLength() != 2 ||
+            SharingPipe.ReadString(ingress[0], "hostname") != reservation.Current.Host ||
+            SharingPipe.ReadString(ingress[0], "service") != reservation.Target ||
+            SharingPipe.Field(ingress[0], "path").ValueKind == JsonValueKind.String ||
+            SharingPipe.ReadString(SharingPipe.Field(ingress[0], "originRequest"), "originServerName") != SharingProof.OriginServerName ||
+            SharingPipe.ReadString(SharingPipe.Field(ingress[0], "originRequest"), "caPool") != caPath ||
+            SharingPipe.Field(SharingPipe.Field(ingress[0], "originRequest"), "noTLSVerify").ValueKind == JsonValueKind.True ||
+            SharingPipe.ReadString(ingress[1], "hostname") != null ||
+            SharingPipe.ReadString(ingress[1], "service") != "http_status:404")
+            throw new IOException("The tunnel route could not be verified. Review its Cloudflare configuration before retrying.");
+    }
+
+    internal async Task WriteProbe(string host, string marker, string? recordedId, Action<string?> rememberId,
+        CancellationToken cancellation) {
+        await RemoveProbe(host, marker, recordedId, rememberId, cancellation);
+        rememberId(null);
+        try {
+            await Send(HttpMethod.Post, Records, new {
+                type = "TXT", name = host, content = marker, comment = marker, ttl = 60
+            }, cancellation);
+        } catch (Exception error) when (!cancellation.IsCancellationRequested && error is IOException or HttpRequestException or OperationCanceledException) {
+            if (!await RemoveProbe(host, marker, null, rememberId, cancellation)) throw;
+            return;
+        }
+        if (!await RemoveProbe(host, marker, null, rememberId, cancellation))
+            throw new IOException("The DNS write probe could not be verified.");
+    }
+
+    private async Task<bool> RemoveProbe(string host, string marker, string? recordedId, Action<string?> rememberId,
+        CancellationToken cancellation) {
+        var records = await RecordsFor(host, cancellation);
+        if (records.Length == 0) return false;
+        if (records.Length != 1 || Required(records[0], "type") != "TXT" ||
+            Required(records[0], "comment") != marker ||
+            Required(records[0], "content").Trim('"') != marker)
+            throw new IOException("The temporary DNS record could not be identified.");
+        var id = RecordId(records[0]);
+        if (recordedId != null && id != recordedId) throw new IOException("The temporary DNS record changed identity.");
+        rememberId(id);
+        await Send(HttpMethod.Delete, $"{Records}/{id}", null, cancellation);
+        if ((await RecordsFor(host, cancellation)).Length != 0)
+            throw new IOException("The temporary DNS record is still present. Retry with access to this zone.");
+        return true;
+    }
+
     internal async Task Configure(StableReservation reservation, IEnumerable<StableAddress> addresses,
         string caPath, CancellationToken cancellation) {
         var ingress = addresses.Select<StableAddress, object>(address => new {
@@ -81,10 +169,14 @@ internal sealed class CloudflareAccount(string account, string zone, string toke
         return RecordId(result);
     }
 
-    internal async Task DeleteRecord(StableReservation reservation, StableAddress address, CancellationToken cancellation) {
+    internal async Task DeleteRecord(StableReservation reservation, StableAddress address, CancellationToken cancellation,
+        bool requireUnchanged = false) {
         var found = await RecordsFor(address.Host, cancellation);
         var record = found.SingleOrDefault(value => Owned(value, reservation, address));
-        if (record.ValueKind == JsonValueKind.Undefined) return;
+        if (record.ValueKind == JsonValueKind.Undefined) {
+            if (requireUnchanged && found.Length != 0) throw new IOException("The retired Cloudflare record changed ownership.");
+            return;
+        }
         var id = Required(record, "id");
         if (!Id(id) || (address.Record != null && id != address.Record))
             throw new IOException("The retired Cloudflare record changed ownership.");

@@ -78,6 +78,44 @@ internal static class ProviderChecks {
                 throw new Exception("Recovery accepted a different or missing recorded DNS ID.");
             } catch (IOException) { }
         }
+        const string marker = "switchboard-verify-fixture";
+        const string probeHost = marker + "." + domain;
+        var probeRecord = new { id = recordId, name = probeHost, type = "TXT", comment = marker, content = marker };
+        string? probeId = null;
+        Expect(HttpMethod.Get, "?name=" + probeHost, Array.Empty<object>());
+        Expect(HttpMethod.Post, "/dns_records", probeRecord, payload =>
+            Require(payload.GetProperty("comment").GetString() == marker, "The probe lacked its ownership marker."));
+        Expect(HttpMethod.Get, "?name=" + probeHost, new[] { probeRecord });
+        Expect(HttpMethod.Delete, "/dns_records/" + recordId, new { id = recordId });
+        Expect(HttpMethod.Get, "?name=" + probeHost, Array.Empty<object>());
+        await client.WriteProbe(probeHost, marker, null, id => probeId = id, default);
+        Require(probeId == recordId, "The verified probe ID was not recorded before deletion.");
+        Expect(HttpMethod.Get, "?name=" + probeHost, new[] { probeRecord });
+        try {
+            await client.WriteProbe(probeHost, marker, replacement, _ => { }, default);
+            throw new Exception("A probe with a different record ID was accepted.");
+        } catch (IOException) { }
+        var tunnel = new { id = tunnelId, name, account_tag = accountId, config_src = "cloudflare", deleted_at = (string?)null };
+        object Route(string routeHost) => new {
+            hostname = routeHost, service = target,
+            originRequest = new { originServerName = SharingProof.OriginServerName, caPool = caFile }
+        };
+        var fallback = new { service = "http_status:404" };
+        var retained = Guid.NewGuid().ToString("D");
+        foreach (var extraRoute in new[] { true, false }) {
+            Expect(HttpMethod.Get, "?is_deleted=false&name=" + name, new[] { tunnel });
+            Expect(HttpMethod.Get, "/cfd_tunnel/" + tunnelId, tunnel);
+            object[] ingress = extraRoute ? [Route(host), Route(candidate), fallback] : [Route(host), fallback];
+            Expect(HttpMethod.Get, "/configurations", new { config = new { ingress } });
+            if (!extraRoute) {
+                Expect(HttpMethod.Get, "/teamnet/routes?tunnel_id=" + tunnelId + "&is_deleted=false&per_page=1", Array.Empty<object>());
+                Expect(HttpMethod.Get, "/connections", new[] { new { id = "still-active" } });
+            }
+            try {
+                await client.RetireTunnel(reservation, retained, caFile, default);
+                throw new Exception("Retired a tunnel that still had another route or connector.");
+            } catch (IOException) { }
+        }
         Require(responses.Count == 0, "A provider operation was skipped.");
         Console.WriteLine("Stable provider verification, idempotent tunnel creation, TLS rules and owned DNS cleanup passed.");
     }

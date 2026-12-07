@@ -169,7 +169,7 @@ internal sealed partial class PublicSharing {
     }
 
     internal async Task Start(bool resetFailures = true, bool explicitStart = true) {
-        if (!CanStart) return;
+        if (!CanStart || (!explicitStart && Mode == Stable && Reservation?.ExplicitStart == true)) return;
         var mode = Mode;
         autoInstance = Pipe.Instance;
         retryOnReplacement = true;
@@ -233,6 +233,12 @@ internal sealed partial class PublicSharing {
             reconnectFailures = 0;
             nextHealthCheck = Environment.TickCount64 + 5000;
             Report("Online", links);
+            if (explicitStart && saved is { ExplicitStart: true } && Reservation == saved) {
+                try { Save(saved with { ExplicitStart = false }); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
+                    Report("Online. Automatic start will stay off until the Start requirement can be saved.", links);
+                }
+            }
             if (explicitStart && !policy.State.AutoEligible) {
                 eligibilityPending = true;
                 RetryEligibility();
@@ -346,7 +352,8 @@ internal sealed partial class PublicSharing {
     }
 
     internal async Task Health() {
-        if (!Enabled || monitoring || stopping || helper is not { } connector || active is not { } operation ||
+        if (!Enabled || monitoring || stopping || (Mode == Stable && Reservation?.PendingCutover == true) ||
+            helper is not { } connector || active is not { } operation ||
             generation is not { } id || origin is not { } host) return;
         var cancellation = operation.Token;
         if (!connector.Alive) {
@@ -492,6 +499,7 @@ internal sealed partial class PublicSharing {
             return;
         }
         if (!Available || Reservation is not { Tunnel: not null } saved || token == null || stopping || providerBusy ||
+            saved.PriorOwner != null || PendingStableSettingsChange ||
             (InUse && (Links == null || helper == null || monitoring))) return;
         var wasOnline = Links;
         var connector = helper;
@@ -534,8 +542,10 @@ internal sealed partial class PublicSharing {
                 var host = "https://" + candidate.Host;
                 replacement = await StageAndCommit(Stable, staged, host, prepared.ExpiresAt, connector, cancellation, () => {
                     if (connector.Lost) throw new IOException("The Cloudflare helper lost its connection during rotation.");
-                    Save(saved = saved with { PendingCutover = true });
+                    if (previousOwner == null || previousGeneration == null)
+                        throw new IOException("The previous public address could not be identified.");
                     MarkRotationCommit(rotation);
+                    Save(saved = saved with { PendingCutover = true, Cutover = new(previousOwner, previousGeneration, staged) });
                 });
                 RequireOperation(operation, previousOwner, cancellation);
                 RequireOwner(Stable, connector, cancellation);
@@ -543,7 +553,7 @@ internal sealed partial class PublicSharing {
                 origin = host;
             }
             RequireConsent(cancellation);
-            Save(saved = saved with { Current = candidate, Candidate = null, Retired = saved.Current, PendingCutover = false });
+            saved = PublishCutover(saved, candidate);
             if (ReferenceEquals(committingRotation, rotation)) committingRotation = null;
             cutover = true;
             Report("New address reserved. Update bookmarks and client settings.", replacement);
@@ -554,9 +564,27 @@ internal sealed partial class PublicSharing {
         } catch (Exception error) {
             if (cancellation.IsCancellationRequested) return;
             if (ReferenceEquals(committingRotation, rotation) && !cutover) {
-                // Commit may already have retired the previous public generation.
-                await Stop(manual: false);
-                Report("The link is unavailable. Retry Regenerate to resume the saved replacement.");
+                try {
+                    if (connector == null || saved.Cutover is not { } pending || saved.Candidate is not { } candidate)
+                        throw new IOException("The saved cutover could not be identified.");
+                    void VerifyOwner() {
+                        RequireOwner(Stable, connector, cancellation);
+                        if (Pipe.Instance != pending.Instance || connector.Lost)
+                            throw new IOException("The runtime changed during cutover.");
+                    }
+                    var result = await SharingRecovery.ResolveCutover(Pipe, pending, saved.Current, candidate, VerifyOwner, cancellation);
+                    if (result.CandidateActive) {
+                        PublishCutover(saved, candidate);
+                        generation = pending.CandidateGeneration;
+                        origin = "https://" + candidate.Host;
+                        Report("New address reserved. Finish Cloudflare cleanup to retire the previous address.", result.Links);
+                    } else {
+                        Save(saved with { PendingCutover = false, Cutover = null });
+                        Report("The previous address is still online. Retry Regenerate to replace it.", result.Links);
+                    }
+                } catch (Exception) when (!cancellation.IsCancellationRequested) {
+                    Report("The active address could not be confirmed. Stop sharing before recovering the saved replacement.");
+                }
             } else if (!cutover) {
                 if (connector is { Alive: true, Lost: true }) {
                     await Health();
@@ -587,6 +615,13 @@ internal sealed partial class PublicSharing {
             }
             manager.Notify();
         }
+    }
+
+    private StableReservation PublishCutover(StableReservation saved, StableAddress candidate) {
+        var published = saved with { Current = candidate, Candidate = null, Retired = saved.Current,
+            PendingCutover = false, Cutover = null };
+        PublishReservation(published);
+        return published;
     }
 
     private async Task Cleanup(CloudflareAccount api, StableReservation saved, CancellationToken cancellation) {
@@ -648,6 +683,11 @@ internal sealed partial class PublicSharing {
             !Guid.TryParseExact(value.Name[12..], "N", out _) ||
             (value.Tunnel != null && !Guid.TryParseExact(value.Tunnel, "D", out _)) ||
             (value.PendingCutover && value.Candidate?.Record == null) ||
+            (value.Cutover != null && (!value.PendingCutover || string.IsNullOrEmpty(value.Cutover.Instance) ||
+                string.IsNullOrEmpty(value.Cutover.PreviousGeneration) || string.IsNullOrEmpty(value.Cutover.CandidateGeneration))) ||
+            (value.PriorOwner != null && (value.PriorOwner.PriorOwner != null ||
+                !ValidReservation(value.PriorOwner) || value.PriorOwner.Tunnel == null ||
+                value.PriorOwner.Current.Record == null || value.PriorOwner.Tunnel == value.Tunnel)) ||
             (value.PendingSetupRecord != null && !CloudflareAccount.Id(value.PendingSetupRecord)) ||
             !Uri.TryCreate(value.Target, UriKind.Absolute, out var url) || url.Port <= 0 ||
             value.Target != "https://127.0.0.1:" + url.Port)
@@ -667,7 +707,9 @@ internal sealed partial class PublicSharing {
 
     private void Save(StableReservation value) => Settings.Atomic(ReservationFile, JsonSerializer.Serialize(value));
     private static StableAddress NewAddress(string domain) => new("switchboard-" + Guid.NewGuid().ToString("N")[..16] + "." + domain);
-    private static GithubTokenStore Credential(StableReservation saved) => new("Switchboard/CloudflareConnector/" + saved.Name);
+    private static GithubTokenStore Credential(StableReservation saved) => saved.ConnectorVersion is Guid version
+        ? new($"Switchboard/CloudflareConnectorVersion/{saved.Tunnel}/{version:N}")
+        : new("Switchboard/CloudflareConnector/" + saved.Name);
     private static Dictionary<string, string> Args(params (string Name, string Value)[] values) =>
         values.ToDictionary(value => value.Name, value => value.Value);
 

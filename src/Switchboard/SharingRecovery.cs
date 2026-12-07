@@ -7,6 +7,32 @@ namespace Switchboard;
 internal static class SharingRecovery {
     internal sealed record Outcome(SharingLinks? Links, bool SuspensionConfirmed, Exception? Failure);
 
+    internal static async Task<(bool CandidateActive, SharingLinks Links)> ResolveCutover(SharingPipe pipe,
+        StableCutover pending, StableAddress previous, StableAddress candidate, Action requireOwner,
+        CancellationToken cancellation, HttpClient? client = null) {
+        const string mode = "stable";
+        requireOwner();
+        var status = await pipe.Request(mode, "status", cancellation: cancellation);
+        requireOwner();
+        if (SharingPipe.ReadString(status, "instance") != pending.Instance ||
+            SharingPipe.ReadString(status, "state") != "online" ||
+            SharingPipe.ReadString(status, "mode") != mode ||
+            pending.PreviousGeneration == pending.CandidateGeneration)
+            throw new IOException("The active Cloudflare address could not be identified.");
+        var generation = SharingPipe.ReadString(status, "generation");
+        if (generation == pending.CandidateGeneration) {
+            var links = await SharingProof.VerifyDiscovery(status, "https://" + candidate.Host, mode, generation,
+                cancellation, client);
+            requireOwner();
+            return (true, links);
+        }
+        if (generation == pending.PreviousGeneration &&
+            SharingPipe.ReadString(SharingPipe.Field(status, "urls"), "web") == "https://" + previous.Host + "/")
+            return (false, await PreservePrevious(pipe, pending.CandidateGeneration, generation,
+                "https://" + previous.Host, requireOwner, cancellation, client));
+        throw new IOException("The runtime reported an unknown public address.");
+    }
+
     internal static async Task<SharingLinks> PreservePrevious(SharingPipe pipe, string? candidate, string generation,
         string origin, Action requireOwner, CancellationToken cancellation, HttpClient? client = null) {
         const string mode = "stable";
