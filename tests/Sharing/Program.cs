@@ -159,7 +159,42 @@ using (var wrongIssuer = new HttpClient(new Fixture((request, _) => new(HttpStat
 })))
     await Reject<IOException>(SharingProof.VerifyDiscovery(online, origin, "instant", "fixture", default, wrongIssuer));
 
-Console.WriteLine("Sharing capability, priority Stop and HTTPS proof fixtures passed.");
+foreach (var activeGeneration in new[] { "previous", "candidate", "unknown" }) {
+    var before = new StableAddress("before.example.test");
+    var after = new StableAddress("after.example.test");
+    var selected = "https://" + (activeGeneration == "candidate" ? after.Host : before.Host);
+    var operations = new List<string>();
+    SharingPipe cutoverPipe = null!;
+    cutoverPipe = new SharingPipe((message, _) => {
+        var request = Json(message);
+        var payload = request.GetProperty("payload");
+        var operation = payload.GetProperty("operation").GetString()!;
+        operations.Add(operation);
+        if (operation == "revoke")
+            Require(payload.GetProperty("generation").GetString() == "candidate", "Revoke targeted the wrong generation.");
+        cutoverPipe.AcceptResult(Json(new {
+            requestId = request.GetProperty("requestId").GetString(), sharingBridge = bridge,
+            instance = "one", state = "online", mode = "stable", generation = activeGeneration,
+            urls = new { web = selected + "/", api = selected + "/api", mcp = selected + "/mcp" }
+        }));
+        return Task.CompletedTask;
+    });
+    cutoverPipe.AcceptStatus(Status(bridge, core));
+    using var discovery = new HttpClient(new Fixture((request, _) => new(HttpStatusCode.OK) {
+        Content = new StringContent(Discovery(selected, request.RequestUri!.AbsolutePath).GetRawText())
+    }));
+    var resolution = SharingRecovery.ResolveCutover(cutoverPipe, new("one", "previous", "candidate"),
+        before, after, () => { }, default, discovery);
+    if (activeGeneration == "unknown") await Reject<IOException>(resolution);
+    else {
+        var result = await resolution;
+        Require(result.CandidateActive == (activeGeneration == "candidate") && result.Links.Web == selected + "/",
+            "The acknowledged generation did not select the expected URL.");
+    }
+    Require(operations.SequenceEqual(activeGeneration == "previous" ? ["status", "revoke", "status"] : ["status"]),
+        "Cutover recovery revoked before learning which generation was active.");
+}
+Console.WriteLine("Sharing capability, priority Stop, HTTPS proof and cutover fixtures passed.");
 await ProviderChecks.Run();
 await RecoveryChecks.Run();
 

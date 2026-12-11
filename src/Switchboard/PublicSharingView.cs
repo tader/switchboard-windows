@@ -104,10 +104,11 @@ public sealed partial class MainWindow {
             ? "Quick to set up. You don’t need a Cloudflare account or domain. Every fresh start creates a new URL, including after stopping, relaunching the helper, restarting your computer, or choosing Regenerate. The previous URL stops working."
             : CustomDomainLinkDescription, panel);
         if (instant) SharingText("For live event streams, use Custom Domain Link.", panel);
-        else if (sharing.Reservation is { } reservation)
-            SharingText(reservation.PendingCutover
-                ? "The previous replacement could not be confirmed. Retry Regenerate before starting this link."
-                : "Reserved address · " + reservation.Current.Host, panel);
+        else if (sharing.Reservation is { } reservation) {
+            SharingText("Reserved address · " + reservation.Current.Host, panel);
+            if (reservation.PendingCutover)
+                SharingText("The previous replacement could not be confirmed. Stop sharing and retry Regenerate to recover the address.", panel);
+        }
 
         var credit = SharingText("Switchboard’s Cloudflare tunnel support was inspired by Federico Viticci’s ", panel);
         var creditLink = ExternalLink("MacRemote",
@@ -150,15 +151,69 @@ public sealed partial class MainWindow {
             }, sharing.CanStart);
         }
 
-        if (sharing.Links != null || (!instant && sharing.Reservation?.Current.Record != null && !sharing.InUse)) {
-            var pendingCleanup = !instant && sharing.Reservation?.Retired != null;
-            AddAction("SharingRegenerate", pendingCleanup ? "Retry Cloudflare cleanup…" : "Regenerate…", async () => {
-                if (!pendingCleanup && !ConfirmSharing("Regenerate link",
+        if (!instant && sharing.Reservation?.Current.Record != null) {
+            AddAction("SharingEditCloudflare", "Edit Cloudflare Settings…", () => {
+                if (sharing.CanEditStableSettings && sharing.Reservation is { } reserved)
+                    EditStableSharing(reserved);
+                return Task.CompletedTask;
+            }, sharing.CanEditStableSettings);
+            if (sharing.PendingStableSettingsChange) {
+                SharingText("Retry the pending change with the same account and zone, or abandon it to make Regenerate available again.", panel);
+                AddAction("SharingAbandonCloudflare", "Abandon pending change…", () => {
+                    if (!ConfirmSharing("Abandon pending Cloudflare change",
+                        "Switchboard will keep the reserved address and its saved credentials. You can finish cleaning up any temporary Cloudflare resources separately.",
+                        "Abandon change", safeDefault: true)) return Task.CompletedTask;
+                    try {
+                        if (sharing.Allows(epoch)) sharing.AbandonStableSettings();
+                    } catch (Exception error) {
+                        sharingNotice = error is System.IO.IOException ? error.Message :
+                            "Could not abandon the change. The recovery record was kept.";
+                        Refresh();
+                    }
+                    RestoreSharingFocus(sharing.PendingStableSettingsChange ? "SharingAbandonCloudflare" : "SharingEditCloudflare");
+                    return Task.CompletedTask;
+                }, sharing.CanAbandonStableSettings);
+            }
+            foreach (var abandoned in sharing.AbandonedStableChanges()) {
+                var id = "SharingAbandonedCleanup" + abandoned.Version.ToString("N");
+                AddAction(id, $"Clean up abandoned change on {abandoned.Draft.Domain}…", async () => {
+                    var token = ManagementToken(abandoned.Draft, "Clean up abandoned Cloudflare change");
+                    if (token == null || !sharing.Allows(epoch)) return;
+                    sharingNotice = null;
+                    try { await sharing.CleanAbandonedStableChange(abandoned.Version, token); }
+                    catch (Exception error) {
+                        if (!sharing.Allows(epoch)) return;
+                        sharingNotice = error is System.IO.IOException ? error.Message :
+                            "Could not finish Cloudflare cleanup. The recovery record was kept.";
+                    }
+                    Refresh();
+                    RestoreSharingFocus(sharing.AbandonedStableChanges().Any(item => item.Version == abandoned.Version)
+                        ? id : "SharingEditCloudflare");
+                }, sharing.Available);
+            }
+            if (sharing.Reservation is { } saved && (saved.PriorOwner != null || saved.Retired != null))
+                AddAction("SharingCloudflareCleanup", "Finish Cloudflare cleanup…", async () => {
+                    if (!sharing.Allows(epoch)) return;
+                    var previous = saved.PriorOwner ?? saved;
+                    if (ManagementToken(previous, "Finish Cloudflare cleanup") is { } token && sharing.Allows(epoch))
+                        await sharing.FinishStableCleanup(token);
+                    RestoreSharingFocus(sharing.Reservation is { PriorOwner: null, Retired: null }
+                        ? "SharingRegenerate" : "SharingCloudflareCleanup");
+                }, sharing.Available);
+        }
+
+        if ((sharing.Links != null || (!instant && sharing.Reservation?.Current.Record != null && !sharing.InUse)) &&
+            (instant || (sharing.Reservation is { Retired: null, PriorOwner: null } && !sharing.PendingStableSettingsChange))) {
+            AddAction("SharingRegenerate", "Regenerate…", async () => {
+                if (!ConfirmSharing("Regenerate link",
                     "Replacing this address retires the previous URL. Update Web UI bookmarks, API base URLs, MCP client settings and provider callback URLs that use it.", "Regenerate", safeDefault: true)) return;
                 if (!sharing.Allows(epoch)) return;
                 if (instant) await sharing.Regenerate(null);
-                else if (ReadSharingToken(pendingCleanup ? "Retry Cloudflare cleanup" : "Regenerate Custom Domain Link") is { } token && sharing.Allows(epoch))
+                else if (sharing.Reservation is { } saved &&
+                    ManagementToken(saved, "Regenerate Custom Domain Link") is { } token && sharing.Allows(epoch)) {
+                    if (saved.PendingCutover && !await sharing.Stop()) return;
                     await sharing.Regenerate(token);
+                }
             }, sharing.Available);
         }
 
@@ -289,10 +344,11 @@ public sealed partial class MainWindow {
         return (dialog, content);
     }
 
-    internal static void AddDialogButtons(Panel panel, Window dialog, string label, RoutedEventHandler action, bool safeDefault = false) {
+    internal static System.Windows.Controls.Button AddDialogButtons(Panel panel, Window dialog, string label, RoutedEventHandler action, bool safeDefault = false,
+        string cancelLabel = "Cancel") {
         var buttons = new WrapPanel { Margin = new Thickness(0,12,0,0) };
         var confirm = new System.Windows.Controls.Button { Content = label, IsDefault = !safeDefault, Padding = new Thickness(12,6,12,6), Margin = new Thickness(0,0,8,0) };
-        var cancel = new System.Windows.Controls.Button { Content = "Cancel", IsCancel = true, IsDefault = safeDefault, Padding = new Thickness(12,6,12,6) };
+        var cancel = new System.Windows.Controls.Button { Content = cancelLabel, IsCancel = true, IsDefault = safeDefault, Padding = new Thickness(12,6,12,6) };
         confirm.Click += action;
         if (safeDefault) {
             buttons.Children.Add(cancel);
@@ -306,16 +362,22 @@ public sealed partial class MainWindow {
             buttons.Children.Add(cancel);
         }
         panel.Children.Add(buttons);
+        return confirm;
     }
 
-    private bool ConfirmSharing(string title, string message, string action, bool safeDefault = false) {
+    private bool ConfirmSharing(string title, string message, string action, bool safeDefault = false,
+        Window? owner = null, string cancelLabel = "Cancel") {
         var (dialog, panel) = SharingDialog(title);
+        if (owner != null) dialog.Owner = owner;
         SharingText(message, panel);
-        AddDialogButtons(panel, dialog, action, (_, _) => dialog.DialogResult = true, safeDefault);
+        AddDialogButtons(panel, dialog, action, (_, _) => dialog.DialogResult = true, safeDefault, cancelLabel);
         var invoker = System.Windows.Input.Keyboard.FocusedElement as FrameworkElement;
         var id = invoker != null ? AutomationProperties.GetAutomationId(invoker) : null;
         try { return dialog.ShowDialog() == true; }
-        finally { if (!string.IsNullOrEmpty(id)) RestoreSharingFocus(id); }
+        finally {
+            if (owner != null) invoker?.Focus();
+            else if (!string.IsNullOrEmpty(id)) RestoreSharingFocus(id);
+        }
     }
 
     private PasswordBox TokenEntry(Panel panel) {
@@ -328,14 +390,106 @@ public sealed partial class MainWindow {
         return input;
     }
 
-    private string? ReadSharingToken(string title) {
+    private string? ManagementToken(StableReservation reservation, string title) {
         var (dialog, panel) = SharingDialog(title);
+        SharingText($"{reservation.Domain}\nAccount ID {reservation.Account}\nZone ID {reservation.Zone}", panel);
+        string? saved = null;
+        try { saved = PublicSharing.ReadManagementCredential(reservation); }
+        catch (Exception) { SharingText("The saved token is unavailable. Enter a Cloudflare token to continue.", panel); }
         var input = TokenEntry(panel);
+        if (saved != null) SharingText("Leave the token blank to use the one saved in Windows Credential Manager.", panel);
         dialog.Loaded += (_, _) => input.Focus();
-        AddDialogButtons(panel, dialog, "Continue", (_, _) => { if (input.Password.Length != 0) dialog.DialogResult = true; });
-        var result = dialog.ShowDialog() == true ? input.Password : null;
-        input.Clear();
-        return result;
+        AddDialogButtons(panel, dialog, "Continue", (_, _) => {
+            if (input.Password.Length != 0 || saved != null) dialog.DialogResult = true;
+        });
+        try { return dialog.ShowDialog() == true ? input.Password.Length == 0 ? saved : input.Password : null; }
+        finally { input.Clear(); }
+    }
+
+    internal void EditStableSharing(StableReservation expected) {
+        var sharing = manager.PublicSharing;
+        var epoch = sharing.ConsentEpoch;
+        var (dialog, panel) = SharingDialog("Edit Cloudflare Settings");
+        SharingText("Reserved address · " + expected.Current.Host, panel);
+        var account = new TextBox { Text = expected.Account, MaxLength = 32 };
+        var zone = new TextBox { Text = expected.Zone, MaxLength = 32 };
+        AutomationProperties.SetAutomationId(account, "SharingEditAccount");
+        AutomationProperties.SetAutomationId(zone, "SharingEditZone");
+        void AddId(string name, TextBox field) {
+            var label = new Label { Content = name, Target = field };
+            AutomationProperties.SetLabeledBy(field, label);
+            panel.Children.Add(label);
+            panel.Children.Add(field);
+        }
+        AddId("Account ID", account);
+        AddId("Zone ID", zone);
+        var input = TokenEntry(panel);
+        AutomationProperties.SetAutomationId(input, "SharingEditToken");
+        SharingText("Switchboard saves the management token in Windows Credential Manager. Saving a token for the current domain creates and removes a temporary DNS record to verify write access.", panel);
+        var message = SharingText("", panel);
+        AutomationProperties.SetLiveSetting(message, AutomationLiveSetting.Polite);
+        using var lifetime = new CancellationTokenSource();
+        dialog.Closed += (_, _) => lifetime.Cancel();
+        dialog.Loaded += (_, _) => account.Focus();
+        string? destination = null;
+        var stopped = false;
+        var replaced = false;
+        var busy = false;
+        bool ChangedOwner() => !string.Equals(account.Text, expected.Account, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(zone.Text, expected.Zone, StringComparison.OrdinalIgnoreCase);
+        string ActionLabel() => !ChangedOwner() ? "Save Changes" : destination == null ? "Verify domain" :
+            !stopped ? "Stop sharing" : "Replace Custom Domain Link";
+
+        var action = AddDialogButtons(panel, dialog, ActionLabel(), async (sender, _) => {
+            if (busy || !sharing.Allows(epoch)) return;
+            var button = (System.Windows.Controls.Button)sender;
+            var change = ChangedOwner();
+            if (change && stopped && !ConfirmSharing("Replace Custom Domain Link",
+                $"The reserved address {expected.Current.Host} will be replaced with a new address on {destination}. Start sharing when you are ready.",
+                "Replace Custom Domain Link", safeDefault: true, owner: dialog, cancelLabel: "Back")) return;
+            busy = true;
+            button.IsEnabled = account.IsEnabled = zone.IsEnabled = input.IsEnabled = false;
+            try {
+                if (change && destination != null && !stopped) {
+                    message.Text = "Stopping sharing…";
+                    stopped = await sharing.StopForStableReplacement(expected);
+                    var held = expected with { ExplicitStart = true };
+                    if (sharing.Reservation == held) expected = held;
+                    message.Text = stopped ? $"Sharing stopped. New domain · {destination}" : "Could not confirm Stop. Retry before replacing the address.";
+                } else if (change && destination == null) {
+                    message.Text = "Verifying the Cloudflare domain…";
+                    destination = await sharing.VerifyDomain(account.Text, zone.Text, input.Password, lifetime.Token);
+                    message.Text = $"New domain · {destination}\nStop sharing to replace the reserved address.";
+                } else {
+                    message.Text = change ? "Reserving the new address…" : "Verifying and saving the Cloudflare token…";
+                    await sharing.UpdateStableSettings(expected, account.Text, zone.Text, input.Password,
+                        destination ?? expected.Domain, lifetime.Token);
+                    replaced = change;
+                    if (dialog.IsVisible) dialog.DialogResult = true;
+                }
+            } catch (Exception error) {
+                if (dialog.IsVisible)
+                    message.Text = error is System.IO.IOException ? error.Message : "Could not complete the Cloudflare change. Check connectivity and retry.";
+            } finally {
+                busy = false;
+                button.IsEnabled = account.IsEnabled = zone.IsEnabled = input.IsEnabled = true;
+                button.Content = ActionLabel();
+                if (dialog.IsVisible) Announce(message);
+            }
+        });
+        void ResetDraft() {
+            destination = null;
+            message.Text = "";
+            action.Content = ActionLabel();
+        }
+        account.TextChanged += (_, _) => ResetDraft();
+        zone.TextChanged += (_, _) => ResetDraft();
+        input.PasswordChanged += (_, _) => ResetDraft();
+        try { dialog.ShowDialog(); }
+        finally {
+            input.Clear();
+            RestoreSharingFocus(replaced ? "SharingStart" : "SharingEditCloudflare");
+        }
     }
 
     private async Task SetupStableSharing() {

@@ -138,6 +138,8 @@ internal static class SharingChecks {
             var cancel = (Button)actions.Children[0];
             var proceed = (Button)actions.Children[1];
             Require(cancel.IsCancel && cancel.IsDefault && !proceed.IsDefault, "The destructive default action was not Cancel.");
+            CheckEditDialog(window, descendants);
+            await CheckStableSettingsTransaction(Path.Combine(fixture, "stable-settings"));
             window.FocusPublicSharing();
             var optOut = manager.PublicSharing.SetExperimental(false);
             if (window.IsActive) {
@@ -205,6 +207,211 @@ internal static class SharingChecks {
             if (originId != null) new GithubTokenStore("Switchboard/CloudflareOrigin/" + originId).Remove();
             Directory.Delete(fixture, true);
         }
+    }
+
+    private static async Task CheckStableSettingsTransaction(string profile) {
+        var prefs = new Settings {
+            Configured = true, SharingMode = "stable",
+            DataPath = Path.Combine(profile, "Data"), StatePath = Path.Combine(profile, "Updater")
+        };
+        using var manager = new Manager(prefs, _ => { }, profile);
+        var sharing = manager.PublicSharing;
+        await sharing.SetExperimental(true);
+        Require(sharing.Enabled, "The settings fixture could not enable experimental sharing.");
+        var root = Path.Combine(manager.Settings.StatePath, "public-sharing");
+        Directory.CreateDirectory(root);
+        var file = Path.Combine(root, "stable.json");
+        var account = new string('a', 32);
+        var zone = new string('b', 32);
+        var record = new string('c', 32);
+        var original = new StableReservation(account, zone, "example.test", "switchboard-" + Guid.NewGuid().ToString("N"),
+            "https://127.0.0.1:12345", Guid.NewGuid().ToString("D"),
+            new("switchboard-0123456789abcdef.example.test", record));
+        File.WriteAllText(file, JsonSerializer.Serialize(original));
+        using var provider = new StableSettingsProvider(original);
+        using var client = new HttpClient(provider) { BaseAddress = new Uri("https://fixture.invalid/client/v4/") };
+        StableReservation? rotated = null;
+        StableReservation? replacement = null;
+        try {
+            try {
+                await sharing.UpdateStableSettings(original, account, zone, "refused-token", original.Domain, default, client);
+                throw new Exception("Cloudflare settings accepted a token without DNS write access.");
+            } catch (IOException) { }
+            Require(sharing.Reservation == original && provider.Probe == null,
+                "A failed DNS write selected a new credential or changed the reserved link.");
+            Require(sharing.PendingStableSettingsChange, "The failed edit did not leave a recovery record.");
+            sharing.AbandonStableSettings();
+            var abandoned = sharing.AbandonedStableChanges().Single();
+            Require(!sharing.PendingStableSettingsChange && sharing.Reservation == original,
+                "Abandoning the edit left Regenerate blocked or changed the selected reservation.");
+            try {
+                await sharing.CleanAbandonedStableChange(abandoned.Version, " ", client);
+                throw new Exception("Abandoned cleanup accepted an invalid token.");
+            } catch (IOException) { }
+            Require(sharing.AbandonedStableChanges().Single() == abandoned && !sharing.PendingStableSettingsChange,
+                "Failed cleanup lost the recovery record or blocked Regenerate again.");
+            provider.AllowWrite = true;
+            await sharing.UpdateStableSettings(original, account, zone, "accepted-token", original.Domain, default, client);
+            var committed = rotated = sharing.Reservation ?? throw new Exception("The saved reservation disappeared after rotation.");
+            Require(committed.ManagementVersion != null && (committed with { ManagementVersion = null }) == original &&
+                PublicSharing.ReadManagementCredential(committed) == "accepted-token" && provider.Probe == null,
+                "Rotation changed the reservation or left the provider probe behind.");
+            await sharing.CleanAbandonedStableChange(abandoned.Version, "accepted-token", client);
+            Require(!sharing.AbandonedStableChanges().Any() && sharing.Reservation == committed &&
+                PublicSharing.ReadManagementCredential(committed) == "accepted-token",
+                "Cleaning abandoned provider resources disturbed the selected credential.");
+            var newZone = new string('d', 32);
+            try {
+                await sharing.UpdateStableSettings(committed, account, newZone, "accepted-token", "new.example.test", default, client);
+                throw new Exception("Replacement was allowed before a confirmed Stop.");
+            } catch (IOException) { }
+            Require(await sharing.StopForStableReplacement(committed), "The stopped fixture could not confirm Stop.");
+            var stopped = sharing.Reservation ?? throw new Exception("Stop removed the saved reservation.");
+            Require(stopped == committed with { ExplicitStart = true }, "Stop did not persist the Start requirement.");
+            File.WriteAllText(Path.Combine(root, "origin-ca.pem"), "fixture");
+            provider.NewZone = newZone;
+            provider.RefuseConfiguration = true;
+            try {
+                await sharing.UpdateStableSettings(stopped, account, newZone, "accepted-token", "new.example.test", default, client);
+                throw new Exception("A replacement with failed provisioning was published.");
+            } catch (IOException) { }
+            Require(sharing.Reservation == stopped && provider.TunnelCreates == 1,
+                "A provisioning failure lost the previous reservation or duplicated the candidate.");
+            provider.RefuseConfiguration = false;
+            await sharing.UpdateStableSettings(stopped, account, newZone, "accepted-token", "new.example.test", default, client);
+            replacement = sharing.Reservation ?? throw new Exception("The replacement reservation was not published.");
+            Require(replacement.Zone == newZone && replacement.Domain == "new.example.test" &&
+                replacement.Tunnel == provider.NewTunnel && replacement.Current.Host.EndsWith(".new.example.test", StringComparison.Ordinal) &&
+                replacement.PriorOwner == stopped && replacement.ExplicitStart && !sharing.InUse && provider.TunnelCreates == 1 &&
+                PublicSharing.ReadManagementCredential(replacement) == "accepted-token",
+                "The stopped zone move lost the previous owner, usable credentials, or the Start requirement.");
+        } finally {
+            foreach (var saved in new[] { rotated, replacement }.OfType<StableReservation>()) {
+                if (saved.ManagementVersion is Guid version)
+                    new GithubTokenStore($"Switchboard/CloudflareManagement/{saved.Name}/{saved.Account}/{saved.Zone}/{version:N}").Remove();
+                if (saved.ConnectorVersion is Guid connectorVersion)
+                    new GithubTokenStore($"Switchboard/CloudflareConnectorVersion/{saved.Tunnel}/{connectorVersion:N}").Remove();
+            }
+            File.Delete(file);
+            File.Delete(Path.Combine(root, "stable-settings.json"));
+            File.Delete(Path.Combine(root, "origin-ca.pem"));
+            await Quit(manager);
+        }
+    }
+
+    private sealed class StableSettingsProvider(StableReservation expected) : HttpMessageHandler {
+        public bool AllowWrite { get; set; }
+        public JsonElement? Probe { get; private set; }
+        public string? NewZone { get; set; }
+        public string NewTunnel { get; } = Guid.NewGuid().ToString("D");
+        public bool RefuseConfiguration { get; set; }
+        public int TunnelCreates { get; private set; }
+        private string? newName;
+        private JsonElement newConfiguration;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+            var path = request.RequestUri!.AbsolutePath;
+            var method = request.Method;
+            var token = request.Headers.Authorization?.Parameter;
+            Require(token == (AllowWrite ? "accepted-token" : "refused-token"), "The provider received the wrong draft token.");
+            if (NewZone != null) return await Replace(request, path, cancellationToken);
+            object result;
+            if (path.EndsWith("/zones/" + expected.Zone, StringComparison.Ordinal)) {
+                result = new { name = expected.Domain, account = new { id = expected.Account } };
+            } else if (path.EndsWith("/token", StringComparison.Ordinal)) {
+                result = "connector-fixture-token";
+            } else if (path.EndsWith("/cfd_tunnel/" + expected.Tunnel, StringComparison.Ordinal)) {
+                result = new { id = expected.Tunnel, name = expected.Name, account_tag = expected.Account,
+                    config_src = "cloudflare", deleted_at = (string?)null };
+            } else if (method == HttpMethod.Get && request.RequestUri.Query == "?name=" + expected.Current.Host) {
+                result = new[] { new { id = expected.Current.Record, name = expected.Current.Host, type = "CNAME",
+                    content = expected.Tunnel + ".cfargotunnel.com", comment = expected.Name, proxied = true } };
+            } else if (method == HttpMethod.Get && path.EndsWith("/dns_records", StringComparison.Ordinal)) {
+                result = Probe is JsonElement probe ? new[] { probe } : Array.Empty<JsonElement>();
+            } else if (method == HttpMethod.Post && path.EndsWith("/dns_records", StringComparison.Ordinal)) {
+                if (!AllowWrite) return new(HttpStatusCode.Forbidden);
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                var fields = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(body.RootElement)!;
+                fields.Add("id", JsonSerializer.SerializeToElement(new string('e', 32)));
+                Probe = JsonSerializer.SerializeToElement(fields);
+                result = Probe.Value;
+            } else if (method == HttpMethod.Delete && path.EndsWith("/dns_records/" + new string('e', 32), StringComparison.Ordinal)) {
+                Require(Probe != null, "Cloudflare received a delete for an unknown probe.");
+                Probe = null;
+                result = new { id = new string('e', 32) };
+            } else {
+                throw new InvalidOperationException("Unexpected settings provider operation: " + method + " " + path);
+            }
+            return Ok(result);
+        }
+
+        private async Task<HttpResponseMessage> Replace(HttpRequestMessage request, string path, CancellationToken cancellation) {
+            var method = request.Method;
+            if (path.EndsWith("/zones/" + NewZone, StringComparison.Ordinal))
+                return Ok(new { name = "new.example.test", account = new { id = expected.Account } });
+            if (path.EndsWith("/cfd_tunnel", StringComparison.Ordinal)) {
+                if (method == HttpMethod.Get) return Ok(Array.Empty<object>());
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellation));
+                newName = body.RootElement.GetProperty("name").GetString();
+                TunnelCreates++;
+                return Ok(new { id = NewTunnel });
+            }
+            if (path.EndsWith("/cfd_tunnel/" + NewTunnel, StringComparison.Ordinal))
+                return Ok(new { id = NewTunnel, name = newName, account_tag = expected.Account,
+                    config_src = "cloudflare", deleted_at = (string?)null });
+            if (path.EndsWith("/configurations", StringComparison.Ordinal)) {
+                if (method == HttpMethod.Put) {
+                    if (RefuseConfiguration) return new(HttpStatusCode.Forbidden);
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellation));
+                    newConfiguration = body.RootElement.Clone();
+                }
+                return Ok(newConfiguration);
+            }
+            if (path.EndsWith("/token", StringComparison.Ordinal)) return Ok("replacement-connector-token");
+            if (path.EndsWith("/zones/" + NewZone + "/dns_records", StringComparison.Ordinal)) {
+                if (method == HttpMethod.Get) return Ok(Array.Empty<object>());
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellation));
+                var fields = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(body.RootElement)!;
+                fields.Add("id", JsonSerializer.SerializeToElement(new string('f', 32)));
+                return Ok(fields);
+            }
+            throw new InvalidOperationException("Unexpected replacement provider operation: " + method + " " + path);
+        }
+
+        private static HttpResponseMessage Ok(object result) => new(HttpStatusCode.OK) {
+            Content = new StringContent(JsonSerializer.Serialize(new { success = true, result }))
+        };
+    }
+
+    private static void CheckEditDialog(MainWindow window, Func<DependencyObject, IEnumerable<DependencyObject>> descendants) {
+        var reservation = new StableReservation(new string('a', 32), new string('b', 32), "example.test",
+            "switchboard-" + Guid.NewGuid().ToString("N"), "https://127.0.0.1:12345", Guid.NewGuid().ToString("D"),
+            new("switchboard-0123456789abcdef.example.test", new string('c', 32)));
+        Exception? failure = null;
+        window.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() => {
+            var dialog = window.OwnedWindows.Cast<Window>().Single(item => item.Title == "Edit Cloudflare Settings");
+            try {
+                var controls = descendants(dialog).OfType<FrameworkElement>().ToArray();
+                var account = controls.OfType<TextBox>().Single(item => AutomationProperties.GetAutomationId(item) == "SharingEditAccount");
+                var zone = controls.OfType<TextBox>().Single(item => AutomationProperties.GetAutomationId(item) == "SharingEditZone");
+                var token = controls.OfType<PasswordBox>().Single(item => AutomationProperties.GetAutomationId(item) == "SharingEditToken");
+                Require(account.Text == reservation.Account && zone.Text == reservation.Zone && token.Password.Length == 0,
+                    "Edit did not prefill the saved IDs with an empty password box.");
+                Require(new PasswordBoxAutomationPeer(token).IsPassword() && AutomationProperties.GetLabeledBy(token) is Label,
+                    "The management token field is not an accessible password control.");
+                Require(Keyboard.FocusedElement == account || System.Windows.Input.FocusManager.GetFocusedElement(dialog) == account,
+                    "The edit dialog did not focus Account ID.");
+                var save = controls.OfType<Button>().Single(item => Equals(item.Content, "Save Changes"));
+                Require(save.IsDefault, "Enter did not default to Save Changes for the same owner.");
+                zone.Text = new string('d', 32);
+                Require(Equals(save.Content, "Verify domain"), "Editing the zone did not require domain verification.");
+                Require(controls.OfType<Button>().Single(item => Equals(item.Content, "Cancel")).IsCancel,
+                    "Escape is not bound to Cancel.");
+            } catch (Exception error) { failure = error; }
+            finally { dialog.Close(); }
+        }));
+        window.EditStableSharing(reservation);
+        if (failure != null) throw failure;
     }
 
     private static async Task CheckSharingContinuations(string fixture) {
